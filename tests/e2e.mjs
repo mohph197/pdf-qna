@@ -2,9 +2,9 @@
 // a real paper, answers questions with a mocked Claude API, and checks
 // highlights, quote navigation, zoom, cache restore, local files, the
 // "open in Paper Q&A" offer, readable viewer URLs, "always open" mode and
-// going back to Chrome's viewer, asking about selected text, the Implement
-// tab's implementation prompts, citation previews (linked and plain-text)
-// and paper info with a mocked Semantic Scholar API, and the Claude Code
+// going back to Chrome's viewer, PDFs behind a human check, asking about
+// selected text, the Implement tab's implementation prompts, citation
+// previews (linked and plain-text) and paper info with a mocked Semantic Scholar API, and the Claude Code
 // backend through the real native helper with a fake claude
 // (tests/fake-claude.mjs).
 //
@@ -286,7 +286,30 @@ for (const p of unlinkedDoc.getPages()) p.node.delete(PDFName.of("Annots"));
 unlinkedDoc.context.trailerInfo.ID = undefined;
 const UNLINKED = Buffer.from(await unlinkedDoc.save());
 
+// Like OpenReview: /gated.pdf redirects to a human check until the "human"
+// cookie is set (by /pass, standing in for completing the check). /picky.pdf
+// serves the PDF only to page loads, never to the viewer's fetch.
+const gatedFetches = [];
 const server = createServer(async (req, res) => {
+  const url = new URL(req.url, "http://x");
+  const human = /(^|;\s*)human=1/.test(req.headers.cookie ?? "");
+  const html = (status, body) => {
+    res.writeHead(status, { "content-type": "text/html; charset=utf-8" });
+    res.end(`<!DOCTYPE html><title>Check</title>${body}`);
+  };
+  if (url.pathname === "/gated.pdf") {
+    gatedFetches.push({ dest: req.headers["sec-fetch-dest"], human });
+    if (!human) {
+      res.writeHead(302, { location: `/challenge?redirect=${encodeURIComponent(req.url)}` });
+      return res.end();
+    }
+  }
+  if (url.pathname === "/challenge") return html(200, "<p>Verifying your browser</p>");
+  if (url.pathname === "/pass") {
+    res.writeHead(302, { "set-cookie": "human=1; Path=/; SameSite=Lax", location: url.searchParams.get("redirect") });
+    return res.end();
+  }
+  if (url.pathname === "/picky.pdf" && req.headers["sec-fetch-dest"] !== "document") return html(403, "<p>Forbidden</p>");
   res.writeHead(200, { "content-type": "application/pdf" });
   res.end(req.url === "/unlinked.pdf" ? UNLINKED : await readFile(PAPER));
 });
@@ -849,6 +872,65 @@ try {
     await page.goto(`${viewer}?src=${encodeURIComponent(`file://${PAPER}`)}`);
     await page.waitForFunction(() => /12 pages|Couldn't/.test(document.body.textContent), { timeout: 30000 });
     assert.match(await status(), /12 pages/);
+  });
+
+  await step("a PDF behind a human check opens after the check is passed in the tab", async () => {
+    const tab = await browser.newPage();
+    const ext = await browser.newPage();
+    await ext.goto(`chrome-extension://${id}/options/options.html`);
+    const tabUrls = () => ext.evaluate(async () => (await chrome.tabs.query({})).map((t) => t.url));
+    const waitForTab = async (test, what) => {
+      for (let i = 0; i < 60 && !(await tabUrls()).some(test); i++) await sleep(250);
+      assert.ok((await tabUrls()).some(test), `no tab ${what}: ${await tabUrls()}`);
+    };
+    // The extension navigates the tab, which leaves puppeteer's handles to it
+    // stale, so its sidebar is read through the extension page instead.
+    const sidebar = (url) =>
+      ext.evaluate((url) => {
+        const view = chrome.extension.getViews({ type: "tab" }).find((w) => w.location.href === url);
+        const q = (sel) => view?.document.querySelector(sel);
+        return { status: q(".qa-status")?.textContent, error: q(".qa-error")?.hidden ? null : q(".qa-error")?.textContent };
+      }, url);
+    const waitForSidebar = async (url, test) => {
+      for (let i = 0; i < 120 && !test(await sidebar(url)); i++) await sleep(250);
+      return sidebar(url);
+    };
+    try {
+      await tab.goto(`${viewer}?src=${encodeURIComponent(`${base}/gated.pdf`)}`);
+      await tab.waitForSelector(".qa-error:not([hidden]) .qa-verify", { timeout: 15000 });
+      assert.match(await tab.$eval(".qa-error", (e) => e.textContent), /127\.0\.0\.1 showed a web page instead of the PDF/);
+      await Promise.race([tab.$eval(".qa-verify", (b) => b.click()).catch(() => {}), sleep(3000)]);
+      await waitForTab((u) => u.startsWith(`${base}/challenge`), "on the check page");
+      // Passing the check: the site sets its cookie and redirects to the PDF.
+      await ext.evaluate(async (url) => {
+        const [t] = (await chrome.tabs.query({})).filter((t) => t.url.includes("/challenge"));
+        await chrome.tabs.update(t.id, { url });
+      }, `${base}/pass?redirect=${encodeURIComponent("/gated.pdf")}`);
+      const pretty = `chrome-extension://${id}/${base}/gated.pdf`;
+      await waitForTab((u) => u === pretty, "back in the viewer");
+      const back = await waitForSidebar(pretty, (s) => /12 pages/.test(s.status) || s.error);
+      assert.match(back.status ?? "", /12 pages/);
+      assert.equal(back.error, null, "unexpected error box");
+      assert.ok(gatedFetches.some((f) => f.human && f.dest !== "document"), "the viewer's fetch didn't send the cookie");
+
+      // A site that still refuses the viewer after the check is not retried.
+      await Promise.race([tab.close().catch(() => {}), sleep(3000)]);
+      const picky = await browser.newPage();
+      await picky.goto(`${viewer}?src=${encodeURIComponent(`${base}/picky.pdf`)}`);
+      await picky.waitForSelector(".qa-verify", { timeout: 15000 });
+      await Promise.race([picky.$eval(".qa-verify", (b) => b.click()).catch(() => {}), sleep(3000)]);
+      const prettyPicky = `chrome-extension://${id}/${base}/picky.pdf`;
+      await waitForTab((u) => u === prettyPicky, "back in the viewer");
+      const again = await waitForSidebar(prettyPicky, (s) => /still sends/.test(s.error ?? ""));
+      assert.match(again.error ?? "", /still sends Paper Q&A a web page instead of the PDF.*Open in Chrome's viewer$/);
+      await Promise.race([picky.close().catch(() => {}), sleep(3000)]);
+    } finally {
+      await ext.evaluate(async (urls) => {
+        const tabs = await chrome.tabs.query({});
+        await chrome.tabs.remove(tabs.filter((t) => urls.some((u) => t.url.includes(u))).map((t) => t.id));
+      }, ["gated.pdf", "picky.pdf", "/challenge"]);
+      await ext.close();
+    }
   });
 
   await step("a PDF tab gets the offer banner, which opens the viewer", async () => {
