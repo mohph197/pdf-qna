@@ -10,6 +10,8 @@
 //                       -> { type: "launched", dir }: a new project folder
 //                          with the prompt and paper, and Claude Code
 //                          started on it in a terminal window
+//   { type: "login" }   -> { type: "login-started" }: a terminal window
+//                          running `claude auth login`
 //
 // Failures are sent as { type: "error", code, message }. Installed by
 // install.sh, which records where node and claude are. Set PAPER_QA_TERMINAL
@@ -22,7 +24,7 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 
-const HOST_VERSION = 1;
+const HOST_VERSION = 2;
 const KICKOFF = "Read IMPLEMENTATION_PROMPT.md and carry it out. The paper it describes is paper.pdf in this folder.";
 // Chrome rejects messages from a host larger than 1 MB.
 const MAX_MESSAGE = 1024 * 1024 - 1024;
@@ -71,6 +73,7 @@ async function handle(msg) {
   if (msg?.type === "ping") return ping();
   if (msg?.type === "run") return run(msg);
   if (msg?.type === "launch") return launch(msg);
+  if (msg?.type === "login") return login();
   throw new HostError("claude_code", `Unknown request "${msg?.type}". Update the Claude Code helper (native-host/install.sh).`);
 }
 
@@ -292,6 +295,29 @@ async function launch({ dir, name, prompt, pdf }) {
   await chmod(script, 0o755);
   await openTerminal(script);
   send({ type: "launched", dir: folder });
+}
+
+// Claude Code's login can expire for good; signing in again needs a browser,
+// so it runs in a terminal window the user can follow.
+async function login() {
+  const claude = requireClaude();
+  const script = join(await mkdtemp(join(tmpdir(), "paper-qa-login-")), "log-in-to-claude-code.command");
+  await writeFile(
+    script,
+    [
+      "#!/bin/sh",
+      `if ${shellQuote(claude)} auth login; then`,
+      "  echo; echo 'Logged in. You can close this window and go back to Paper Q&A.'",
+      "else",
+      "  echo; echo 'Logging in did not finish. Run: claude auth login'",
+      "fi",
+      'exec "${SHELL:-/bin/sh}" -l',
+      "",
+    ].join("\n"),
+  );
+  await chmod(script, 0o755);
+  await openTerminal(script);
+  send({ type: "login-started" });
 }
 
 const started = (cmd, args) =>

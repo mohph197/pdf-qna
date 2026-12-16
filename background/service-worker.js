@@ -3,7 +3,7 @@
 // backend, talks to the native helper that runs Claude Code.
 
 import { ClaudeError, askPaper, findSystems, listModels, writeImplementation } from "./claude.js";
-import { claudeCodeStatus, launchClaudeCode } from "./claude-code.js";
+import { claudeCodeStatus, launchClaudeCode, loginClaudeCode } from "./claude-code.js";
 import { ScholarError, lookupPaper } from "./scholar.js";
 import { getSettings } from "../shared/models.js";
 
@@ -219,6 +219,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === "claudeCodeStatus") {
     claudeCodeStatus()
       .then((status) => sendResponse({ ok: true, ...status }))
+      .catch((e) => sendResponse({ ok: false, error: { code: e.code ?? "error", message: e.message } }));
+    return true; // async response
+  }
+  if (msg?.type === "claudeCodeLogin") {
+    loginClaudeCode()
+      .then(() => sendResponse({ ok: true }))
       .catch((e) => sendResponse({ ok: false, error: { code: e.code ?? "error", message: e.message } }));
     return true; // async response
   }
