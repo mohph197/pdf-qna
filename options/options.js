@@ -81,6 +81,15 @@ $("checkClaudeCode").addEventListener("click", async () => {
     : `✗ ${res?.error?.message ?? "Request failed."}`;
 });
 
+$("loginClaudeCode").addEventListener("click", async () => {
+  const status = $("claudeCodeStatus");
+  status.textContent = "Opening a terminal…";
+  const res = await chrome.runtime.sendMessage({ type: "claudeCodeLogin" });
+  status.textContent = res?.ok
+    ? "Finish logging in in the terminal window that opened."
+    : `✗ ${res?.error?.message ?? "Request failed."}`;
+});
+
 $("toggleKey").addEventListener("click", () => {
   const input = $("apiKey");
   input.type = input.type === "password" ? "text" : "password";

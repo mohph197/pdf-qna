@@ -6,7 +6,7 @@
 import { ClaudeError } from "./claude.js";
 
 export const HOST = "com.paperqa.claude_code";
-const DONE = new Set(["result", "pong", "launched"]);
+const DONE = new Set(["result", "pong", "launched", "login-started"]);
 // The prompts in shared/ name the API's server tools.
 const WEB_TOOLS_NOTE = "Here the web_search and web_fetch tools are called WebSearch and WebFetch.";
 
@@ -69,7 +69,7 @@ export async function claudeCodeStatus() {
 function resultError(reply) {
   const detail = [reply.text, ...(reply.errors ?? [])].filter(Boolean).join(" ").trim() || reply.subtype || "unknown error";
   if (/not logged in|\/login|invalid api key|authenticat|oauth/i.test(detail)) {
-    return new ClaudeError("claude_code_auth", `Claude Code isn't logged in. Run claude in a terminal and log in, then try again. (${detail})`);
+    return new ClaudeError("claude_code_auth", "Claude Code needs you to log in again.");
   }
   if (/usage limit|rate.?limit/i.test(detail)) return new ClaudeError("rate_limit", `Claude Code: ${detail}`);
   if (/model/i.test(detail) && /not (found|available|exist)|invalid|unknown/i.test(detail)) {
@@ -149,4 +149,20 @@ export async function launchClaudeCode({ dir, name, prompt, pdf, signal, onStatu
   onStatus?.("Starting Claude Code…");
   const reply = await callHost({ type: "launch", dir, name, prompt, pdf }, { signal });
   return { dir: reply.dir };
+}
+
+/** Opens a terminal window running `claude auth login`. */
+export async function loginClaudeCode() {
+  try {
+    await callHost({ type: "login" });
+  } catch (e) {
+    // A helper installed before this request existed.
+    if (/Unknown request/.test(e.message)) {
+      throw new ClaudeError(
+        "claude_code_setup",
+        "Update the Claude Code helper to log in from here: run the install command on the options page again. Or run claude auth login in a terminal.",
+      );
+    }
+    throw e;
+  }
 }

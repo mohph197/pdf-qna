@@ -6,8 +6,9 @@
 // Claude Code backend, the finished prompt is handed straight to Claude Code
 // in a new project folder.
 
-import { SETTINGS_ERRORS, getSettings } from "../../shared/models.js";
+import { getSettings } from "../../shared/models.js";
 import { h } from "./dom.js";
+import { errorAction } from "./error-actions.mjs";
 
 const state = {
   doc: null, // { hash, name, pageTexts } of the open PDF
@@ -248,12 +249,8 @@ function setError(err) {
   ui.error.replaceChildren();
   if (!err) return;
   ui.error.append(h("span", {}, err.message));
-  if (SETTINGS_ERRORS.has(err.code)) {
-    ui.error.append(
-      " ",
-      h("button", { class: "qa-link", type: "button", onclick: () => chrome.runtime.openOptionsPage() }, "Open settings"),
-    );
-  }
+  const action = errorAction(err);
+  if (action) ui.error.append(" ", action);
 }
 
 function render() {

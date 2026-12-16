@@ -50,7 +50,7 @@ function call(message) {
         const msg = JSON.parse(buf.subarray(4, 4 + buf.readUInt32LE(0)).toString());
         buf = buf.subarray(4 + buf.readUInt32LE(0));
         replies.push(msg);
-        if (["result", "pong", "launched", "error"].includes(msg.type)) {
+        if (["result", "pong", "launched", "login-started", "error"].includes(msg.type)) {
           host.stdin.end();
           resolve(replies);
         }
@@ -81,7 +81,7 @@ const step = async (name, fn) => {
 try {
   await step("ping reports where Claude Code is and its version", async () => {
     const [pong] = await call({ type: "ping" });
-    assert.deepEqual(pong, { type: "pong", host: 1, claude, version: "9.9.9 (Claude Code)" });
+    assert.deepEqual(pong, { type: "pong", host: 2, claude, version: "9.9.9 (Claude Code)" });
   });
 
   await step("a run sends the paper on stdin with no tools and returns the structured output", async () => {
@@ -155,6 +155,16 @@ try {
     const script = scripts.map((s) => readFileSync(s, "utf8")).find((s) => s.includes(`cd '${first.dir}' ||`));
     assert.ok(script, "no terminal was opened on the first project");
     assert.match(script, new RegExp(`'${claude}' 'Read IMPLEMENTATION_PROMPT\\.md and carry it out\\.`));
+  });
+
+  await step("login opens a terminal running claude auth login", async () => {
+    const before = existsSync(terminalLog) ? readFileSync(terminalLog, "utf8").trim().split("\n").length : 0;
+    const [reply] = await call({ type: "login" });
+    assert.deepEqual(reply, { type: "login-started" });
+    const logged = () => readFileSync(terminalLog, "utf8").trim().split("\n");
+    for (let i = 0; i < 50 && logged().length <= before; i++) await new Promise((r) => setTimeout(r, 100));
+    const script = readFileSync(logged().at(-1), "utf8");
+    assert.match(script, new RegExp(`if '${claude}' auth login; then`));
   });
 
   await step("a missing Claude Code is reported", async () => {

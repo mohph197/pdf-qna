@@ -2,10 +2,11 @@
 // per-PDF cache and annotated export.
 
 import { buildIndex, matchQuote, pageText } from "../../lib/matcher.js";
-import { SETTINGS_ERRORS, getSettings, modelInfo } from "../../shared/models.js";
+import { getSettings, modelInfo } from "../../shared/models.js";
 import { exportAnnotated } from "./export.js";
 import { answersToMarkdown } from "./markdown.js";
 import { h } from "./dom.js";
+import { errorAction } from "./error-actions.mjs";
 import { initPapers } from "./papers.mjs";
 import { initImplement, setImplementDocument } from "./implement.mjs";
 
@@ -182,12 +183,8 @@ function setError(err) {
   ui.error.replaceChildren();
   if (!err) return;
   ui.error.append(h("span", {}, err.message));
-  if (SETTINGS_ERRORS.has(err.code)) {
-    ui.error.append(
-      " ",
-      h("button", { class: "qa-link", type: "button", onclick: () => chrome.runtime.openOptionsPage() }, "Open settings"),
-    );
-  }
+  const action = errorAction(err);
+  if (action) ui.error.append(" ", action);
 }
 
 function badge(match) {

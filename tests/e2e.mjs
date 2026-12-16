@@ -299,6 +299,7 @@ const TMP = mkdtempSync(join(tmpdir(), "paper-qa-e2e-"));
 const PROFILE = join(TMP, "profile");
 const PROJECTS = join(TMP, "projects");
 const CLAUDE_LOG = join(TMP, "claude.log");
+const TERMINAL_LOG = join(TMP, "terminal.log");
 
 const browser = await puppeteer.launch({
   executablePath: CHROME,
@@ -973,6 +974,21 @@ try {
     assert.deepEqual(sources, [CODE_URL]);
     assert.match(await page.$eval(".qa-impl-status", (e) => e.textContent), /Claude Code started in .*-2$/);
     assert.equal(apiCalls.length, before, "the Claude API must not be called");
+
+    // An expired login gets a short message and a button that opens a
+    // terminal running claude auth login.
+    await page.click(".qa-tab:nth-child(1)");
+    await page.type(".qa-input", "FAKE_NOT_LOGGED_IN?");
+    await page.click(".qa-compose .qa-btn:not(.qa-primary)");
+    await page.click(".qa-primary");
+    await page.waitForSelector(".qa-error:not([hidden]) .qa-login", { timeout: 30000 });
+    assert.equal(await page.$eval(".qa-error > span", (e) => e.textContent), "Claude Code needs you to log in again.");
+    const terminals = () => (existsSync(TERMINAL_LOG) ? readFileSync(TERMINAL_LOG, "utf8").trim().split("\n") : []);
+    const opened = terminals().length;
+    await page.click(".qa-error .qa-login");
+    await page.waitForFunction(() => /Finish logging in/.test(document.querySelector(".qa-login-note").textContent), { timeout: 15000 });
+    for (let i = 0; i < 50 && terminals().length <= opened; i++) await sleep(100);
+    assert.match(readFileSync(terminals().at(-1), "utf8"), /' auth login; then/);
     await page.evaluate(() => chrome.storage.local.set({ backend: "api" }));
   });
 
@@ -1001,7 +1017,7 @@ function registerClaudeCodeHelper(id) {
     }),
   );
   const claude = exe("claude", `exec "${process.execPath}" "${join(ROOT, "tests/fake-claude.mjs")}" "$@"`);
-  const terminal = exe("terminal", "exit 0");
+  const terminal = exe("terminal", `echo "$1" >> "${TERMINAL_LOG}"`);
   const host = exe(
     "host",
     [
