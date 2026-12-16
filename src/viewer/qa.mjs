@@ -548,19 +548,30 @@ async function loadFromParam() {
   } catch (e) {
     setStatus("");
     if (e.code === "verify") {
+      if (!params.has("checked")) {
+        // Show the site's check or sign-in page in this tab. The service
+        // worker brings the PDF back here once the site serves it. Replacing
+        // this page keeps Back from returning here and bouncing forward again.
+        const site = new URL(src).hostname;
+        setStatus(`Opening ${site} to verify you're human…`);
+        try {
+          await chrome.runtime.sendMessage({ type: "verifyPdf", src });
+          location.replace(src);
+          return;
+        } catch {
+          /* fall through to the error below */
+        }
+      }
       // Just back from passing the check, yet still refused: going round
       // again won't help, so offer Chrome's own viewer instead.
-      setError(
-        params.has("checked")
-          ? {
-              code: "verify_failed",
-              message:
-                `${new URL(src).hostname} still sends Paper Q&A a web page instead of the PDF. ` +
-                "Read it in Chrome's PDF viewer, or download it and drop the file here.",
-              src,
-            }
-          : { code: "verify", message: e.message, src },
-      );
+      setStatus("");
+      setError({
+        code: "verify_failed",
+        message:
+          `${new URL(src).hostname} still sends Paper Q&A a web page instead of the PDF. ` +
+          "Read it in Chrome's PDF viewer, or download it and drop the file here.",
+        src,
+      });
       return;
     }
     const fileHint = src.startsWith("file:")
@@ -595,14 +606,7 @@ async function fetchBytes(src) {
   // after a redirect. Only the tab itself can show that page, and once it has
   // been passed the site's cookies let us fetch the PDF.
   if (/html/i.test(res.headers.get("content-type") ?? "")) {
-    const site = new URL(res.url || src).hostname || new URL(src).hostname;
-    throw Object.assign(
-      new Error(
-        `${site} showed a web page instead of the PDF, probably a check that you're human or a sign-in page. ` +
-          "Open the page, complete it, and the PDF opens here again.",
-      ),
-      { code: "verify" },
-    );
+    throw Object.assign(new Error("the site showed a web page instead of the PDF"), { code: "verify" });
   }
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   throw new Error(`the server didn't send a PDF (${res.headers.get("content-type") || "unknown type"})`);

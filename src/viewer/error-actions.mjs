@@ -1,15 +1,13 @@
 // The button shown after an error message in the sidebar: "Log in to Claude
-// Code" when its login has expired, "Open the page" when the PDF's site
-// showed a human check or sign-in page instead of the PDF ("Open in Chrome's
-// viewer" if it still does after that), otherwise "Open settings" for errors
-// the options page can fix.
+// Code" when its login has expired, "Open in Chrome's viewer" when the PDF's
+// site still serves a web page after its human check was passed in the tab,
+// otherwise "Open settings" for errors the options page can fix.
 
 import { SETTINGS_ERRORS } from "../../shared/models.js";
 import { h } from "./dom.js";
 
 export function errorAction(err) {
   if (err.code === "claude_code_auth") return loginButton();
-  if (err.code === "verify" && err.src) return verifyButton(err.src);
   if (err.code === "verify_failed" && err.src) {
     return h(
       "button",
@@ -54,16 +52,3 @@ function loginButton() {
   return h("span", {}, button, note);
 }
 
-// The service worker opens the PDF's URL in this tab and brings the PDF back
-// into the viewer once the site serves it.
-function verifyButton(src) {
-  return h(
-    "button",
-    {
-      class: "qa-link qa-verify",
-      type: "button",
-      onclick: () => chrome.runtime.sendMessage({ type: "verifyPdf", src }),
-    },
-    "Open the page",
-  );
-}

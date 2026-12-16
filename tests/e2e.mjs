@@ -896,10 +896,9 @@ try {
       return sidebar(url);
     };
     try {
-      await tab.goto(`${viewer}?src=${encodeURIComponent(`${base}/gated.pdf`)}`);
-      await tab.waitForSelector(".qa-error:not([hidden]) .qa-verify", { timeout: 15000 });
-      assert.match(await tab.$eval(".qa-error", (e) => e.textContent), /127\.0\.0\.1 showed a web page instead of the PDF/);
-      await Promise.race([tab.$eval(".qa-verify", (b) => b.click()).catch(() => {}), sleep(3000)]);
+      // The viewer goes to the check page by itself, replacing its own
+      // history entry so that Back doesn't bounce forward again.
+      await Promise.race([tab.goto(`${viewer}?src=${encodeURIComponent(`${base}/gated.pdf`)}`).catch(() => {}), sleep(5000)]);
       await waitForTab((u) => u.startsWith(`${base}/challenge`), "on the check page");
       // Passing the check: the site sets its cookie and redirects to the PDF.
       await ext.evaluate(async (url) => {
@@ -916,9 +915,7 @@ try {
       // A site that still refuses the viewer after the check is not retried.
       await Promise.race([tab.close().catch(() => {}), sleep(3000)]);
       const picky = await browser.newPage();
-      await picky.goto(`${viewer}?src=${encodeURIComponent(`${base}/picky.pdf`)}`);
-      await picky.waitForSelector(".qa-verify", { timeout: 15000 });
-      await Promise.race([picky.$eval(".qa-verify", (b) => b.click()).catch(() => {}), sleep(3000)]);
+      await Promise.race([picky.goto(`${viewer}?src=${encodeURIComponent(`${base}/picky.pdf`)}`).catch(() => {}), sleep(5000)]);
       const prettyPicky = `chrome-extension://${id}/${base}/picky.pdf`;
       await waitForTab((u) => u === prettyPicky, "back in the viewer");
       const again = await waitForSidebar(prettyPicky, (s) => /still sends/.test(s.error ?? ""));

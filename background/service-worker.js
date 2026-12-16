@@ -222,12 +222,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return;
   }
   // The PDF's site showed a web page (a human check or sign-in) to the
-  // viewer's fetch. Only a real visit in the tab can pass it.
+  // viewer's fetch. Only a real visit in the tab can pass it, so the viewer
+  // opens the PDF's URL in its tab once the tab is marked here.
   if (msg?.type === "verifyPdf" && sender.tab && /^https?:/i.test(msg.src ?? "")) {
-    chrome.storage.session
-      .set({ [`verify:${sender.tab.id}`]: Date.now() })
-      .then(() => chrome.tabs.update(sender.tab.id, { url: msg.src }));
-    return;
+    chrome.storage.session.set({ [`verify:${sender.tab.id}`]: Date.now() }).then(() => sendResponse({ ok: true }));
+    return true; // async response
   }
   if (msg?.type === "lookupPaper") {
     getSettings()
