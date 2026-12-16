@@ -531,7 +531,8 @@ async function restore() {
 // Document loading
 
 async function loadFromParam() {
-  const src = new URLSearchParams(location.search).get("src");
+  const params = new URLSearchParams(location.search);
+  const src = params.get("src");
   if (!src) return;
   state.src = src;
   // Show the PDF's own URL in the address bar; the service worker routes it
@@ -545,6 +546,34 @@ async function loadFromParam() {
     await app.open({ data: bytes.slice(), filename: /\.pdf$/i.test(name) ? name : `${name}.pdf` });
     app.setTitleUsingUrl?.(src, src);
   } catch (e) {
+    setStatus("");
+    if (e.code === "verify") {
+      if (!params.has("checked")) {
+        // Show the site's check or sign-in page in this tab. The service
+        // worker brings the PDF back here once the site serves it. Replacing
+        // this page keeps Back from returning here and bouncing forward again.
+        const site = new URL(src).hostname;
+        setStatus(`Opening ${site} to verify you're human…`);
+        try {
+          await chrome.runtime.sendMessage({ type: "verifyPdf", src });
+          location.replace(src);
+          return;
+        } catch {
+          /* fall through to the error below */
+        }
+      }
+      // Just back from passing the check, yet still refused: going round
+      // again won't help, so offer Chrome's own viewer instead.
+      setStatus("");
+      setError({
+        code: "verify_failed",
+        message:
+          `${new URL(src).hostname} still sends Paper Q&A a web page instead of the PDF. ` +
+          "Read it in Chrome's PDF viewer, or download it and drop the file here.",
+        src,
+      });
+      return;
+    }
     const fileHint = src.startsWith("file:")
       ? ' For local files, enable "Allow access to file URLs" for Paper Q&A on chrome://extensions.'
       : "";
@@ -570,8 +599,23 @@ async function fetchBytes(src) {
     });
   }
   const res = await fetch(src, { credentials: "include" });
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (isPdf(bytes)) return bytes;
+  // Sites behind a human check (OpenReview's Cloudflare Turnstile, for
+  // example) or a sign-in answer with a web page instead of the PDF, often
+  // after a redirect. Only the tab itself can show that page, and once it has
+  // been passed the site's cookies let us fetch the PDF.
+  if (/html/i.test(res.headers.get("content-type") ?? "")) {
+    throw Object.assign(new Error("the site showed a web page instead of the PDF"), { code: "verify" });
+  }
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return new Uint8Array(await res.arrayBuffer());
+  throw new Error(`the server didn't send a PDF (${res.headers.get("content-type") || "unknown type"})`);
+}
+
+// PDF readers accept "%PDF-" anywhere in the first kilobyte.
+function isPdf(bytes) {
+  const head = String.fromCharCode(...bytes.subarray(0, 1024));
+  return head.includes("%PDF-");
 }
 
 async function onDocumentLoaded() {

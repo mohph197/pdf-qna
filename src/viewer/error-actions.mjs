@@ -1,12 +1,24 @@
 // The button shown after an error message in the sidebar: "Log in to Claude
-// Code" when its login has expired, otherwise "Open settings" for errors the
-// options page can fix.
+// Code" when its login has expired, "Open in Chrome's viewer" when the PDF's
+// site still serves a web page after its human check was passed in the tab,
+// otherwise "Open settings" for errors the options page can fix.
 
 import { SETTINGS_ERRORS } from "../../shared/models.js";
 import { h } from "./dom.js";
 
 export function errorAction(err) {
   if (err.code === "claude_code_auth") return loginButton();
+  if (err.code === "verify_failed" && err.src) {
+    return h(
+      "button",
+      {
+        class: "qa-link",
+        type: "button",
+        onclick: async () => chrome.tabs.update((await chrome.tabs.getCurrent()).id, { url: err.src }),
+      },
+      "Open in Chrome's viewer",
+    );
+  }
   if (SETTINGS_ERRORS.has(err.code)) {
     return h("button", { class: "qa-link", type: "button", onclick: () => chrome.runtime.openOptionsPage() }, "Open settings");
   }
@@ -39,3 +51,4 @@ function loginButton() {
   );
   return h("span", {}, button, note);
 }
+

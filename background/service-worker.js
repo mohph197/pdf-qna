@@ -12,10 +12,12 @@ const VIEWER = chrome.runtime.getURL("vendor/pdfjs/web/viewer.html");
 const looksLikePdf = (url) => /^(https?|file):/i.test(url) && /\.pdf($|[?#])/i.test(url);
 
 // The PDF's own fragment ("#page=3") becomes the viewer's, which pdf.js reads.
-function viewerUrl(src) {
+// `checked` tells the viewer the tab has just passed the site's human check.
+function viewerUrl(src, { checked = false } = {}) {
   if (!src) return VIEWER;
   const i = src.indexOf("#");
-  return i < 0 ? `${VIEWER}?src=${encodeURIComponent(src)}` : `${VIEWER}?src=${encodeURIComponent(src.slice(0, i))}${src.slice(i)}`;
+  const query = `?src=${encodeURIComponent(i < 0 ? src : src.slice(0, i))}${checked ? "&checked=1" : ""}`;
+  return `${VIEWER}${query}${i < 0 ? "" : src.slice(i)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -54,7 +56,7 @@ chrome.webRequest.onHeadersReceived.addListener(
       chrome.storage.session.set({ [`pdf:${details.tabId}`]: details.url });
       // Open it in the viewer before Chrome's own viewer shows it. A POST
       // response can't be fetched again, so those stay in Chrome's viewer.
-      if (details.method === "GET") autoOpen(details.tabId, details.url);
+      if (details.method === "GET") autoOpen(details.tabId, details.url, { afterCheck: true });
     }
   },
   { urls: ["http://*/*", "https://*/*"], types: ["main_frame"] },
@@ -73,13 +75,31 @@ async function isPdfTab(tab) {
 // automatically opened PDF is remembered so that going Back to it shows the
 // PDF itself instead of bouncing into the viewer again; the memory is cleared
 // once the tab goes elsewhere.
-async function autoOpen(tabId, url) {
-  const { openMode } = await getSettings();
-  if (openMode !== "always") return;
-  const key = `auto:${tabId}`;
-  if ((await chrome.storage.session.get(key))[key] === url) return;
-  await chrome.storage.session.set({ [key]: url });
-  chrome.tabs.update(tabId, { url: viewerUrl(url) }).catch(() => {});
+//
+// A tab the viewer sent to a site's human check or sign-in page (see
+// "verifyPdf" below) goes back to the viewer, whatever the open mode, when
+// the site serves the PDF.
+async function autoOpen(tabId, url, { afterCheck = false } = {}) {
+  const checked = afterCheck && (await takeVerify(tabId));
+  if (!checked) {
+    const { openMode } = await getSettings();
+    if (openMode !== "always") return;
+    const key = `auto:${tabId}`;
+    if ((await chrome.storage.session.get(key))[key] === url) return;
+  }
+  await chrome.storage.session.set({ [`auto:${tabId}`]: url });
+  chrome.tabs.update(tabId, { url: viewerUrl(url, { checked }) }).catch(() => {});
+}
+
+// A check left unfinished doesn't reroute PDFs opened in that tab much later.
+const VERIFY_TTL = 30 * 60 * 1000;
+
+async function takeVerify(tabId) {
+  const key = `verify:${tabId}`;
+  const since = (await chrome.storage.session.get(key))[key];
+  if (!since) return false;
+  await chrome.storage.session.remove(key);
+  return Date.now() - since < VERIFY_TTL;
 }
 
 chrome.tabs.onUpdated.addListener(async (tabId, change, tab) => {
@@ -112,7 +132,9 @@ chrome.tabs.onUpdated.addListener(async (tabId, change, tab) => {
   if (openMode !== "never") offer(tab);
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => chrome.storage.session.remove([`pdf:${tabId}`, `auto:${tabId}`]));
+chrome.tabs.onRemoved.addListener((tabId) =>
+  chrome.storage.session.remove([`pdf:${tabId}`, `auto:${tabId}`, `verify:${tabId}`]),
+);
 
 async function offer(tab) {
   // Preferred: a small banner inside the tab. Chrome's PDF viewer may refuse
@@ -198,6 +220,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.always) chrome.storage.local.set({ openMode: "always" });
     chrome.tabs.update(sender.tab.id, { url: viewerUrl(sender.tab.url) });
     return;
+  }
+  // The PDF's site showed a web page (a human check or sign-in) to the
+  // viewer's fetch. Only a real visit in the tab can pass it, so the viewer
+  // opens the PDF's URL in its tab once the tab is marked here.
+  if (msg?.type === "verifyPdf" && sender.tab && /^https?:/i.test(msg.src ?? "")) {
+    chrome.storage.session.set({ [`verify:${sender.tab.id}`]: Date.now() }).then(() => sendResponse({ ok: true }));
+    return true; // async response
   }
   if (msg?.type === "lookupPaper") {
     getSettings()
