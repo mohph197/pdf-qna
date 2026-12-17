@@ -69,10 +69,7 @@ chrome.webRequest.onHeadersReceived.addListener(
     const isPdf = type.includes("application/pdf") || (type.includes("octet-stream") && looksLikePdf(details.url));
     if (isPdf && !attachment) {
       chrome.storage.session.set({ [`pdf:${details.tabId}`]: details.url });
-      // Open it in the viewer before Chrome's own viewer shows it. A POST
-      // response can't be fetched again, so those stay in Chrome's viewer,
-      // unless the POST ends a human check (see autoOpen).
-      autoOpen(details.tabId, details.url, { afterCheck: true, post: details.method !== "GET" });
+      pdfArrived(details.tabId, details.url, details.method !== "GET");
     }
   },
   { urls: ["http://*/*", "https://*/*"], types: ["main_frame"] },
@@ -87,29 +84,80 @@ async function isPdfTab(tab) {
   return stored === tab.url;
 }
 
+// A PDF's response headers arrived in a tab.
+//
+// When the viewer couldn't fetch the PDF itself, it sent the tab to the PDF's
+// URL (see "verifyPdf" below) so that the site could show whatever it needs
+// to, such as a human check or a sign-in page, and serve the PDF the way it
+// serves it to anyone. Once it does, the PDF is taken from the tab
+// (takeFromTab) and handed to the viewer, whatever the open mode. Cloudflare's
+// check (ACM's Digital Library, for one) ends by posting a form to the PDF's
+// URL plus a token and answers that POST with the PDF.
+//
+// Otherwise a GET is opened in the viewer before Chrome's own viewer shows it,
+// in "always open" mode. A POST response can't be fetched again, so those
+// stay in Chrome's viewer.
+async function pdfArrived(tabId, url, post) {
+  const src = await takeVerify(tabId);
+  if (src && (!post || samePath(src, url))) {
+    await chrome.storage.session.set({ [`take:${tabId}`]: post ? src : url });
+    return;
+  }
+  if (!post) autoOpen(tabId, url);
+}
+
 // "Always open" mode makes Paper Q&A the default PDF viewer. The tab's last
 // automatically opened PDF is remembered so that going Back to it shows the
 // PDF itself instead of bouncing into the viewer again; the memory is cleared
 // once the tab goes elsewhere.
-//
-// A tab the viewer sent to a site's human check or sign-in page (see
-// "verifyPdf" below) goes back to the viewer, whatever the open mode, when
-// the site serves the PDF. Cloudflare's check (ACM's Digital Library, for
-// one) ends by posting a form to the PDF's URL and answers that POST with the
-// PDF itself; the viewer then fetches the URL it had, with the check's cookie.
-async function autoOpen(tabId, url, { afterCheck = false, post = false } = {}) {
-  const verified = afterCheck ? await takeVerify(tabId) : null;
-  const checked = !!verified && (!post || samePath(verified, url));
-  if (checked && post) url = verified;
-  if (!checked) {
-    if (post) return;
-    const { openMode } = await getSettings();
-    if (openMode !== "always") return;
-    const key = `auto:${tabId}`;
-    if ((await chrome.storage.session.get(key))[key] === url) return;
+async function autoOpen(tabId, url) {
+  const { openMode } = await getSettings();
+  if (openMode !== "always") return;
+  const key = `auto:${tabId}`;
+  if ((await chrome.storage.session.get(key))[key] === url) return;
+  await chrome.storage.session.set({ [key]: url });
+  chrome.tabs.update(tabId, { url: viewerUrl(url) }).catch(() => {});
+}
+
+// Reads the PDF the tab is showing and opens the viewer on it. The bytes go
+// through chrome.storage.local (as "handoff:<tab>", which the viewer reads
+// and removes) because they can be larger than session storage allows. If
+// the PDF can't be read, the viewer fetches it itself as a last try.
+async function takeFromTab(tab, src) {
+  let data = null;
+  try {
+    const [res] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: readPdf, args: [src] });
+    data = res?.result ?? null;
+  } catch {
+    /* the page refused scripts */
   }
-  await chrome.storage.session.set({ [`auto:${tabId}`]: url });
-  chrome.tabs.update(tabId, { url: viewerUrl(url, { checked }) }).catch(() => {});
+  const clean = withoutCheckTokens(src).split("#")[0];
+  if (data) await chrome.storage.local.set({ [`handoff:${tab.id}`]: { src: clean, data, at: Date.now() } });
+  // Going Back to the PDF in "always open" mode then shows the PDF itself.
+  await chrome.storage.session.set({ [`auto:${tab.id}`]: tab.url });
+  chrome.tabs.update(tab.id, { url: viewerUrl(src, { checked: true }) }).catch(() => {});
+}
+
+// Injected into the PDF's tab, so its requests are the site's own, with its
+// cookies. Must be self-contained. Tries the copy the tab just loaded from
+// the HTTP cache, then fetches the PDF. Returns it as base64, or null.
+async function readPdf(src) {
+  const attempts = [
+    () => fetch(location.href, { cache: "only-if-cached", mode: "same-origin", credentials: "include" }),
+    () => fetch(src, { credentials: "include" }),
+  ];
+  for (const attempt of attempts) {
+    try {
+      const bytes = new Uint8Array(await (await attempt()).arrayBuffer());
+      if (!String.fromCharCode(...bytes.subarray(0, 1024)).includes("%PDF-")) continue;
+      let binary = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      return btoa(binary);
+    } catch {
+      /* try the next way */
+    }
+  }
+  return null;
 }
 
 // A check left unfinished doesn't reroute PDFs opened in that tab much later.
@@ -142,6 +190,13 @@ chrome.tabs.onUpdated.addListener(async (tabId, change, tab) => {
   // Local files send no response headers to watch, so catch them here.
   if (change.status === "loading" && /^file:/i.test(tab.url ?? "") && looksLikePdf(tab.url)) autoOpen(tabId, tab.url);
   if (change.status !== "complete") return;
+  // The PDF the viewer sent this tab for has loaded: take it to the viewer.
+  const take = (await chrome.storage.session.get(`take:${tabId}`))[`take:${tabId}`];
+  if (take && samePath(take, tab.url ?? "")) {
+    await chrome.storage.session.remove(`take:${tabId}`);
+    takeFromTab(tab, take);
+    return;
+  }
   // A hard reload (which skips the service worker) of a readable viewer URL
   // ends on an error page. If no extension page runs in the tab, reroute it.
   const rerouted = viewerForPrettyUrl(tab.url);
@@ -163,9 +218,17 @@ chrome.tabs.onUpdated.addListener(async (tabId, change, tab) => {
   if (openMode !== "never") offer(tab);
 });
 
-chrome.tabs.onRemoved.addListener((tabId) =>
-  chrome.storage.session.remove([`pdf:${tabId}`, `auto:${tabId}`, `verify:${tabId}`]),
-);
+chrome.tabs.onRemoved.addListener((tabId) => {
+  chrome.storage.session.remove([`pdf:${tabId}`, `auto:${tabId}`, `verify:${tabId}`, `take:${tabId}`]);
+  chrome.storage.local.remove(`handoff:${tabId}`);
+});
+
+// PDFs handed to a viewer that never read them (the browser was closed
+// meanwhile) aren't kept: tab IDs start over with the browser.
+chrome.runtime.onStartup.addListener(async () => {
+  const keys = Object.keys(await chrome.storage.local.get(null)).filter((k) => k.startsWith("handoff:"));
+  if (keys.length) chrome.storage.local.remove(keys);
+});
 
 async function offer(tab) {
   // Preferred: a small banner inside the tab. Chrome's PDF viewer may refuse

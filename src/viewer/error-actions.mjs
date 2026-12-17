@@ -1,7 +1,7 @@
 // The button shown after an error message in the sidebar: "Log in to Claude
-// Code" when its login has expired, "Open in Chrome's viewer" when the PDF's
-// site still serves a web page after its human check was passed in the tab,
-// otherwise "Open settings" for errors the options page can fix.
+// Code" when its login has expired, "Open in Chrome's viewer" when the PDF
+// couldn't be had even from its own tab, otherwise "Open settings" for errors
+// the options page can fix.
 
 import { SETTINGS_ERRORS } from "../../shared/models.js";
 import { h } from "./dom.js";

@@ -540,7 +540,9 @@ async function loadFromParam() {
   if (/^(https?|file):/i.test(src)) history.replaceState(history.state, "", chrome.runtime.getURL("") + src + location.hash);
   setStatus("Loading PDF…");
   try {
-    const bytes = await fetchBytes(src);
+    // Back from the PDF's own tab, the service worker has usually read the
+    // PDF there (see takeFromTab), as the site serves it to its own pages.
+    const bytes = (params.has("checked") && (await takeHandoff(src))) || (await fetchBytes(src));
     const name = decodeURIComponent(new URL(src).pathname.split("/").pop() || "document.pdf");
     // pdf.js transfers (detaches) the buffer it is given, so hand it a copy.
     await app.open({ data: bytes.slice(), filename: /\.pdf$/i.test(name) ? name : `${name}.pdf` });
@@ -549,11 +551,12 @@ async function loadFromParam() {
     setStatus("");
     if (e.code === "verify") {
       if (!params.has("checked")) {
-        // Show the site's check or sign-in page in this tab. The service
-        // worker brings the PDF back here once the site serves it. Replacing
-        // this page keeps Back from returning here and bouncing forward again.
+        // Visit the PDF's URL in this tab, showing the site's check or
+        // sign-in page if it has one. The service worker brings the PDF back
+        // here once the site serves it. Replacing this page keeps Back from
+        // returning here and bouncing forward again.
         const site = new URL(src).hostname;
-        setStatus(`Opening ${site} to verify you're human…`);
+        setStatus(`Opening the PDF on ${site}…`);
         try {
           await chrome.runtime.sendMessage({ type: "verifyPdf", src });
           location.replace(src);
@@ -562,13 +565,14 @@ async function loadFromParam() {
           /* fall through to the error below */
         }
       }
-      // Just back from passing the check, yet still refused: going round
-      // again won't help, so offer Chrome's own viewer instead.
+      // Back from the PDF's tab, yet it couldn't be read there and the site
+      // still refuses: going round again won't help, so offer Chrome's own
+      // viewer instead.
       setStatus("");
       setError({
         code: "verify_failed",
         message:
-          `${new URL(src).hostname} still sends Paper Q&A a web page instead of the PDF. ` +
+          `Paper Q&A couldn't get the PDF from ${new URL(src).hostname}, even from its own tab (${e.message}). ` +
           "Read it in Chrome's PDF viewer, or download it and drop the file here.",
         src,
       });
@@ -580,6 +584,18 @@ async function loadFromParam() {
     setError({ code: "load", message: `Couldn't load the PDF: ${e.message}.${fileHint}` });
     setStatus("");
   }
+}
+
+async function takeHandoff(src) {
+  const key = `handoff:${(await chrome.tabs.getCurrent())?.id}`;
+  const handoff = (await chrome.storage.local.get(key))[key];
+  if (!handoff) return null;
+  await chrome.storage.local.remove(key);
+  if (handoff.src !== src) return null;
+  const binary = atob(handoff.data);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return isPdf(bytes) ? bytes : null;
 }
 
 async function fetchBytes(src) {
@@ -598,18 +614,21 @@ async function fetchBytes(src) {
       xhr.send();
     });
   }
-  const res = await fetch(src, { credentials: "include" });
+  // Many sites don't serve a PDF to the viewer's own request: they show a
+  // human check (OpenReview, Cloudflare's) or a sign-in page instead, or
+  // serve PDFs only to their own pages. Whatever the reason, the tab then
+  // visits the PDF's URL itself, where the site does whatever it needs to,
+  // and the PDF is read from there (see takeFromTab in the service worker).
+  const toTab = (reason) => Object.assign(new Error(reason), { code: "verify" });
+  let res;
+  try {
+    res = await fetch(src, { credentials: "include" });
+  } catch (e) {
+    throw toTab(e.message);
+  }
   const bytes = new Uint8Array(await res.arrayBuffer());
   if (isPdf(bytes)) return bytes;
-  // Sites behind a human check (OpenReview's Cloudflare Turnstile, for
-  // example) or a sign-in answer with a web page instead of the PDF, often
-  // after a redirect. Only the tab itself can show that page, and once it has
-  // been passed the site's cookies let us fetch the PDF.
-  if (/html/i.test(res.headers.get("content-type") ?? "")) {
-    throw Object.assign(new Error("the site showed a web page instead of the PDF"), { code: "verify" });
-  }
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  throw new Error(`the server didn't send a PDF (${res.headers.get("content-type") || "unknown type"})`);
+  throw toTab(res.ok ? `the server didn't send a PDF (${res.headers.get("content-type") || "unknown type"})` : `HTTP ${res.status}`);
 }
 
 // PDF readers accept "%PDF-" anywhere in the first kilobyte.
