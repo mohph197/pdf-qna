@@ -288,8 +288,12 @@ const UNLINKED = Buffer.from(await unlinkedDoc.save());
 
 // Like OpenReview: /gated.pdf redirects to a human check until the "human"
 // cookie is set (by /pass, standing in for completing the check). /picky.pdf
-// serves the PDF only to page loads, never to the viewer's fetch.
+// serves the PDF only to page loads, never to the viewer's fetch. Like
+// Cloudflare's check (ACM's Digital Library): /cf.pdf answers with the check
+// page at its own URL, which posts a form back to the URL plus a token, and
+// that POST is answered with the PDF.
 const gatedFetches = [];
+const cfFetches = [];
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const human = /(^|;\s*)human=1/.test(req.headers.cookie ?? "");
@@ -305,6 +309,13 @@ const server = createServer(async (req, res) => {
     }
   }
   if (url.pathname === "/challenge") return html(200, "<p>Verifying your browser</p>");
+  if (url.pathname === "/cf.pdf") {
+    const cleared = /(^|;\s*)cf_clearance=1/.test(req.headers.cookie ?? "");
+    cfFetches.push({ method: req.method, dest: req.headers["sec-fetch-dest"], cleared });
+    if (req.method === "POST" && url.searchParams.has("__cf_chl_f_tk")) {
+      res.setHeader("set-cookie", "cf_clearance=1; Path=/; SameSite=None; Secure");
+    } else if (!cleared) return html(403, "<p>Just a moment...</p>");
+  }
   if (url.pathname === "/pass") {
     res.writeHead(302, { "set-cookie": "human=1; Path=/; SameSite=Lax", location: url.searchParams.get("redirect") });
     return res.end();
@@ -911,9 +922,36 @@ try {
       assert.match(back.status ?? "", /12 pages/);
       assert.equal(back.error, null, "unexpected error box");
       assert.ok(gatedFetches.some((f) => f.human && f.dest !== "document"), "the viewer's fetch didn't send the cookie");
+      await Promise.race([tab.close().catch(() => {}), sleep(3000)]);
+
+      // Cloudflare's check: the PDF comes back as the answer to a POST, and
+      // the viewer fetches the PDF's own URL, without the check's token.
+      const cf = await browser.newPage();
+      await Promise.race([cf.goto(`${viewer}?src=${encodeURIComponent(`${base}/cf.pdf`)}`).catch(() => {}), sleep(5000)]);
+      await waitForTab((u) => u === `${base}/cf.pdf`, "on the check page");
+      await ext.evaluate(async (url) => {
+        const [t] = (await chrome.tabs.query({})).filter((t) => t.url === url);
+        await chrome.scripting.executeScript({
+          target: { tabId: t.id },
+          func: () => {
+            const form = document.createElement("form");
+            form.method = "POST";
+            form.action = "/cf.pdf?__cf_chl_f_tk=token";
+            document.body.append(form);
+            form.submit();
+          },
+        });
+      }, `${base}/cf.pdf`);
+      const prettyCf = `chrome-extension://${id}/${base}/cf.pdf`;
+      await waitForTab((u) => u === prettyCf, "back in the viewer");
+      const cfBack = await waitForSidebar(prettyCf, (s) => /12 pages/.test(s.status) || s.error);
+      assert.match(cfBack.status ?? "", /12 pages/);
+      assert.equal(cfBack.error, null, "unexpected error box");
+      assert.ok(cfFetches.some((f) => f.method === "POST" && f.dest === "document"), "the check's form wasn't posted");
+      assert.ok(cfFetches.some((f) => f.method === "GET" && f.cleared && f.dest !== "document"), "the viewer's fetch didn't send the cookie");
+      await Promise.race([cf.close().catch(() => {}), sleep(3000)]);
 
       // A site that still refuses the viewer after the check is not retried.
-      await Promise.race([tab.close().catch(() => {}), sleep(3000)]);
       const picky = await browser.newPage();
       await Promise.race([picky.goto(`${viewer}?src=${encodeURIComponent(`${base}/picky.pdf`)}`).catch(() => {}), sleep(5000)]);
       const prettyPicky = `chrome-extension://${id}/${base}/picky.pdf`;
@@ -925,7 +963,7 @@ try {
       await ext.evaluate(async (urls) => {
         const tabs = await chrome.tabs.query({});
         await chrome.tabs.remove(tabs.filter((t) => urls.some((u) => t.url.includes(u))).map((t) => t.id));
-      }, ["gated.pdf", "picky.pdf", "/challenge"]);
+      }, ["gated.pdf", "picky.pdf", "cf.pdf", "/challenge"]);
       await ext.close();
     }
   });

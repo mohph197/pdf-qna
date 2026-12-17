@@ -15,9 +15,24 @@ const looksLikePdf = (url) => /^(https?|file):/i.test(url) && /\.pdf($|[?#])/i.t
 // `checked` tells the viewer the tab has just passed the site's human check.
 function viewerUrl(src, { checked = false } = {}) {
   if (!src) return VIEWER;
+  src = withoutCheckTokens(src);
   const i = src.indexOf("#");
   const query = `?src=${encodeURIComponent(i < 0 ? src : src.slice(0, i))}${checked ? "&checked=1" : ""}`;
   return `${VIEWER}${query}${i < 0 ? "" : src.slice(i)}`;
+}
+
+// Cloudflare's human check sends the tab back to the PDF's URL with one-time
+// "__cf_chl_*" tokens added, and its own page removes them from the address
+// bar, which a PDF can't do. The viewer wants the PDF's own URL.
+function withoutCheckTokens(src) {
+  if (!/^https?:.*__cf_chl_/i.test(src)) return src;
+  try {
+    const url = new URL(src);
+    for (const key of [...url.searchParams.keys()]) if (key.startsWith("__cf_chl_")) url.searchParams.delete(key);
+    return url.href;
+  } catch {
+    return src;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -55,8 +70,9 @@ chrome.webRequest.onHeadersReceived.addListener(
     if (isPdf && !attachment) {
       chrome.storage.session.set({ [`pdf:${details.tabId}`]: details.url });
       // Open it in the viewer before Chrome's own viewer shows it. A POST
-      // response can't be fetched again, so those stay in Chrome's viewer.
-      if (details.method === "GET") autoOpen(details.tabId, details.url, { afterCheck: true });
+      // response can't be fetched again, so those stay in Chrome's viewer,
+      // unless the POST ends a human check (see autoOpen).
+      autoOpen(details.tabId, details.url, { afterCheck: true, post: details.method !== "GET" });
     }
   },
   { urls: ["http://*/*", "https://*/*"], types: ["main_frame"] },
@@ -78,10 +94,15 @@ async function isPdfTab(tab) {
 //
 // A tab the viewer sent to a site's human check or sign-in page (see
 // "verifyPdf" below) goes back to the viewer, whatever the open mode, when
-// the site serves the PDF.
-async function autoOpen(tabId, url, { afterCheck = false } = {}) {
-  const checked = afterCheck && (await takeVerify(tabId));
+// the site serves the PDF. Cloudflare's check (ACM's Digital Library, for
+// one) ends by posting a form to the PDF's URL and answers that POST with the
+// PDF itself; the viewer then fetches the URL it had, with the check's cookie.
+async function autoOpen(tabId, url, { afterCheck = false, post = false } = {}) {
+  const verified = afterCheck ? await takeVerify(tabId) : null;
+  const checked = !!verified && (!post || samePath(verified, url));
+  if (checked && post) url = verified;
   if (!checked) {
+    if (post) return;
     const { openMode } = await getSettings();
     if (openMode !== "always") return;
     const key = `auto:${tabId}`;
@@ -94,12 +115,22 @@ async function autoOpen(tabId, url, { afterCheck = false } = {}) {
 // A check left unfinished doesn't reroute PDFs opened in that tab much later.
 const VERIFY_TTL = 30 * 60 * 1000;
 
+// The PDF's URL the viewer sent the tab to, if it did so lately.
 async function takeVerify(tabId) {
   const key = `verify:${tabId}`;
-  const since = (await chrome.storage.session.get(key))[key];
-  if (!since) return false;
+  const verify = (await chrome.storage.session.get(key))[key];
+  if (!verify) return null;
   await chrome.storage.session.remove(key);
-  return Date.now() - since < VERIFY_TTL;
+  return Date.now() - verify.since < VERIFY_TTL ? verify.src : null;
+}
+
+function samePath(a, b) {
+  try {
+    const [x, y] = [new URL(a), new URL(b)];
+    return x.origin === y.origin && x.pathname === y.pathname;
+  } catch {
+    return false;
+  }
 }
 
 chrome.tabs.onUpdated.addListener(async (tabId, change, tab) => {
@@ -225,7 +256,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // viewer's fetch. Only a real visit in the tab can pass it, so the viewer
   // opens the PDF's URL in its tab once the tab is marked here.
   if (msg?.type === "verifyPdf" && sender.tab && /^https?:/i.test(msg.src ?? "")) {
-    chrome.storage.session.set({ [`verify:${sender.tab.id}`]: Date.now() }).then(() => sendResponse({ ok: true }));
+    const verify = { since: Date.now(), src: withoutCheckTokens(msg.src) };
+    chrome.storage.session.set({ [`verify:${sender.tab.id}`]: verify }).then(() => sendResponse({ ok: true }));
     return true; // async response
   }
   if (msg?.type === "lookupPaper") {
