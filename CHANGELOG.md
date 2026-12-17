@@ -2,6 +2,20 @@
 
 All notable changes to Paper Q&A are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.6.0](https://github.com/mohph197/pdf-qna/compare/v1.5.0...v1.6.0) (2026-12-16)
+
+
+### Features
+
+* **citations:** step through grouped citations like [2], [50] and expand [23]–[25] ranges ([#22](https://github.com/mohph197/pdf-qna/issues/22)) ([df889a0](https://github.com/mohph197/pdf-qna/commit/df889a071ba83058e549174fc6a333cbf76919a6))
+* **claude-code:** log in to Claude Code again from the sidebar and options page ([#26](https://github.com/mohph197/pdf-qna/issues/26)) ([3226388](https://github.com/mohph197/pdf-qna/commit/32263886d97e92095f7d59c92f9d06cd2912c60b))
+* **sidebar:** scroll a newly answered question into view ([#24](https://github.com/mohph197/pdf-qna/issues/24)) ([f933823](https://github.com/mohph197/pdf-qna/commit/f933823716a1afd7aef42d2fa82bfd49a10eb709))
+
+
+### Bug Fixes
+
+* **viewer:** open PDFs behind a human check, such as OpenReview's ([#27](https://github.com/mohph197/pdf-qna/issues/27)) ([28a0062](https://github.com/mohph197/pdf-qna/commit/28a00629e0b4708047a7f99f3c271306111a078d))
+
 ## [1.5.0](https://github.com/mohph197/pdf-qna/compare/v1.4.0...v1.5.0) (2026-11-01)
 
 
