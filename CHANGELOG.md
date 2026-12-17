@@ -2,6 +2,14 @@
 
 All notable changes to Paper Q&A are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.6.1](https://github.com/mohph197/pdf-qna/compare/v1.6.0...v1.6.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **viewer:** open PDFs behind Cloudflare's human check, such as the ACM Digital Library's ([#28](https://github.com/mohph197/pdf-qna/issues/28)) ([3e27b31](https://github.com/mohph197/pdf-qna/commit/3e27b31db59fb7281dd788b35dc831f265fee712))
+* **viewer:** read PDFs from their own tab when a site won't serve them to Paper Q&A ([#29](https://github.com/mohph197/pdf-qna/issues/29)) ([05eeb96](https://github.com/mohph197/pdf-qna/commit/05eeb9682243641c9f82e32d5a6c602e98fca56c))
+
 ## [1.6.0](https://github.com/mohph197/pdf-qna/compare/v1.5.0...v1.6.0) (2026-12-16)
 
 
