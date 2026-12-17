@@ -288,12 +288,15 @@ const UNLINKED = Buffer.from(await unlinkedDoc.save());
 
 // Like OpenReview: /gated.pdf redirects to a human check until the "human"
 // cookie is set (by /pass, standing in for completing the check). /picky.pdf
-// serves the PDF only to page loads, never to the viewer's fetch. Like
+// serves the PDF only to page loads, never to any fetch. /own.pdf serves it
+// only to the site's own pages and page loads, and refuses the viewer's
+// fetch with a plain-text 403, as some publishers do. Like
 // Cloudflare's check (ACM's Digital Library): /cf.pdf answers with the check
 // page at its own URL, which posts a form back to the URL plus a token, and
 // that POST is answered with the PDF.
 const gatedFetches = [];
 const cfFetches = [];
+const ownFetches = [];
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const human = /(^|;\s*)human=1/.test(req.headers.cookie ?? "");
@@ -319,6 +322,15 @@ const server = createServer(async (req, res) => {
   if (url.pathname === "/pass") {
     res.writeHead(302, { "set-cookie": "human=1; Path=/; SameSite=Lax", location: url.searchParams.get("redirect") });
     return res.end();
+  }
+  if (url.pathname === "/own.pdf") {
+    const site = req.headers["sec-fetch-site"];
+    const dest = req.headers["sec-fetch-dest"];
+    ownFetches.push({ site, dest });
+    if (site !== "same-origin" && dest !== "document") {
+      res.writeHead(403, { "content-type": "text/plain" });
+      return res.end("Forbidden");
+    }
   }
   if (url.pathname === "/picky.pdf" && req.headers["sec-fetch-dest"] !== "document") return html(403, "<p>Forbidden</p>");
   res.writeHead(200, { "content-type": "application/pdf" });
@@ -951,19 +963,36 @@ try {
       assert.ok(cfFetches.some((f) => f.method === "GET" && f.cleared && f.dest !== "document"), "the viewer's fetch didn't send the cookie");
       await Promise.race([cf.close().catch(() => {}), sleep(3000)]);
 
-      // A site that still refuses the viewer after the check is not retried.
+      // A site that serves PDFs only to its own pages: the PDF is read in the
+      // tab, by the site's own page, and handed to the viewer.
+      const own = await browser.newPage();
+      await Promise.race([own.goto(`${viewer}?src=${encodeURIComponent(`${base}/own.pdf`)}`).catch(() => {}), sleep(5000)]);
+      const prettyOwn = `chrome-extension://${id}/${base}/own.pdf`;
+      await waitForTab((u) => u === prettyOwn, "back in the viewer");
+      const ownBack = await waitForSidebar(prettyOwn, (s) => /12 pages/.test(s.status) || s.error);
+      assert.match(ownBack.status ?? "", /12 pages/);
+      assert.equal(ownBack.error, null, "unexpected error box");
+      assert.ok(ownFetches.some((f) => f.dest === "document"), "the tab didn't load the PDF");
+      assert.equal(
+        await ext.evaluate(async () => Object.keys(await chrome.storage.local.get(null)).filter((k) => k.startsWith("handoff:")).length),
+        0,
+        "the handed-over PDF was left in storage",
+      );
+      await Promise.race([own.close().catch(() => {}), sleep(3000)]);
+
+      // A site that refuses even its own pages after the check isn't retried.
       const picky = await browser.newPage();
       await Promise.race([picky.goto(`${viewer}?src=${encodeURIComponent(`${base}/picky.pdf`)}`).catch(() => {}), sleep(5000)]);
       const prettyPicky = `chrome-extension://${id}/${base}/picky.pdf`;
       await waitForTab((u) => u === prettyPicky, "back in the viewer");
-      const again = await waitForSidebar(prettyPicky, (s) => /still sends/.test(s.error ?? ""));
-      assert.match(again.error ?? "", /still sends Paper Q&A a web page instead of the PDF.*Open in Chrome's viewer$/);
+      const again = await waitForSidebar(prettyPicky, (s) => /couldn't get the PDF/.test(s.error ?? ""));
+      assert.match(again.error ?? "", /couldn't get the PDF from 127\.0\.0\.1, even from its own tab.*Open in Chrome's viewer$/);
       await Promise.race([picky.close().catch(() => {}), sleep(3000)]);
     } finally {
       await ext.evaluate(async (urls) => {
         const tabs = await chrome.tabs.query({});
         await chrome.tabs.remove(tabs.filter((t) => urls.some((u) => t.url.includes(u))).map((t) => t.id));
-      }, ["gated.pdf", "picky.pdf", "cf.pdf", "/challenge"]);
+      }, ["gated.pdf", "picky.pdf", "own.pdf", "cf.pdf", "/challenge"]);
       await ext.close();
     }
   });
