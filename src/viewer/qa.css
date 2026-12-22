@@ -637,14 +637,22 @@ a.qa-web-source {
 .qa-pop .qa-pop-source {
   margin: 4px 0 0;
 }
-/* Stepping through citations cited together ("[2], [50]", "[23]–[25]"). */
+/* Stepping through citations cited together ("[2], [50]", "[23]–[25]"), or
+   through the places a reference is cited. */
 .qa-pop-nav {
+  position: sticky;
+  top: -12px; /* the card's padding: stays put while the card scrolls */
+  z-index: 1;
   display: flex;
   align-items: center;
   gap: 8px;
   margin: 0 0 8px;
-  padding-bottom: 8px;
+  padding: 8px 0;
   border-bottom: 1px solid var(--qa-border);
+  background: var(--qa-panel);
+}
+.qa-pop > div > .qa-pop-nav:first-child {
+  margin-top: -8px;
 }
 .qa-pop-count {
   flex: 1;
@@ -686,4 +694,72 @@ a.qa-web-source {
 .textLayer span.qa-cite-text,
 .textLayer span.qa-cite-text span {
   cursor: pointer;
+}
+
+/* Bibliography entries: clicking one lists where it's cited (papers.mjs). */
+.textLayer span.qa-ref-entry {
+  cursor: pointer;
+  background-color: color-mix(in srgb, var(--qa-accent) 14%, transparent);
+}
+.qa-cited-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.qa-cited-list li + li {
+  margin-top: 2px;
+}
+.qa-cited-at {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.qa-cited-at:hover {
+  background: var(--qa-bg);
+}
+.qa-cited-at[aria-current="true"] {
+  border-color: var(--qa-accent);
+  background: color-mix(in srgb, var(--qa-accent) 10%, transparent);
+}
+.qa-cited-page {
+  flex: none;
+  min-width: 34px;
+  color: var(--qa-muted);
+  font-variant-numeric: tabular-nums;
+}
+.qa-cited-text mark {
+  padding: 0 1px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--qa-accent) 30%, transparent);
+  color: inherit;
+  font-weight: 600;
+}
+/* The citation the card went to, on its page. */
+.qa-cite-mark {
+  position: absolute;
+  z-index: 1;
+  border-radius: 3px;
+  outline: 2px solid var(--qa-accent);
+  pointer-events: none;
+  animation: qa-cite-mark 1.6s ease-out 1;
+}
+@keyframes qa-cite-mark {
+  0%,
+  30% {
+    background-color: color-mix(in srgb, var(--qa-accent) 45%, transparent);
+    outline-offset: 2px;
+  }
+  100% {
+    background-color: transparent;
+    outline-offset: 0;
+  }
 }

@@ -4,7 +4,7 @@
 // "open in Paper Q&A" offer, readable viewer URLs, "always open" mode and
 // going back to Chrome's viewer, PDFs behind a human check, asking about
 // selected text, the Implement tab's implementation prompts, citation
-// previews (linked and plain-text) and paper info with a mocked Semantic Scholar API, and the Claude Code
+// previews (linked and plain-text), where a reference is cited, and paper info with a mocked Semantic Scholar API, and the Claude Code
 // backend through the real native helper with a fake claude
 // (tests/fake-claude.mjs).
 //
@@ -438,6 +438,32 @@ try {
   page.on("pageerror", (e) => errors.push(e.message));
   page.on("console", (m) => m.text().startsWith("Paper Q&A") && errors.push(m.text()));
   const status = () => page.$eval(".qa-status", (e) => e.textContent);
+  // The centre of the text-layer span that starts with `needle` (a
+  // bibliography entry's first line), once it is rendered, on screen and has
+  // stayed put for a poll.
+  const spanAt = (needle) =>
+    page
+      .waitForFunction(
+        (needle) => {
+          const span = [...document.querySelectorAll(".textLayer span")].find((s) => s.textContent.startsWith(needle));
+          if (!span) {
+            if (PDFViewerApplication.page !== 9) PDFViewerApplication.page = 9;
+            return null;
+          }
+          const r = span.getBoundingClientRect();
+          const point = { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+          const last = window.__spanAt;
+          window.__spanAt = point;
+          if (document.elementFromPoint(point.x, point.y) !== span) {
+            span.scrollIntoView({ block: "center" });
+            return null;
+          }
+          return last?.x === point.x && last?.y === point.y && point;
+        },
+        { timeout: 10000, polling: 250 },
+        needle,
+      )
+      .then((h) => h.jsonValue());
 
   await step("options page saves an API key", async () => {
     await page.goto(`chrome-extension://${id}/options/options.html`);
@@ -566,6 +592,64 @@ try {
     assert.equal(await page.evaluate(() => PDFViewerApplication.page), before, "stepping turned the page");
     await page.keyboard.press("Escape");
     assert.equal(await page.$(".qa-pop"), null);
+  });
+
+  await step("clicking a bibliography entry lists where it is cited and steps through them", async () => {
+    const at = await spanAt("C. Szegedy, W. Liu");
+    await page.mouse.move(at.x, at.y);
+    await page.waitForSelector(".textLayer span.qa-ref-entry", { timeout: 5000 });
+    assert.match(await page.$$eval(".textLayer span.qa-ref-entry", (els) => els.map((e) => e.textContent).join(" ")), /^\[44\].*Szegedy.*Going deeper with convolu-.*CVPR , 2015\.$/);
+    await page.mouse.click(at.x, at.y);
+    await page.waitForSelector(".qa-pop .qa-cited-at", { timeout: 10000 });
+    const card = await page.$eval(".qa-pop", (e) => ({
+      ref: e.querySelector(".qa-pop-ref").textContent,
+      count: e.querySelector(".qa-pop-count").textContent,
+      pages: [...e.querySelectorAll(".qa-cited-page")].map((p) => p.textContent),
+      first: e.querySelector(".qa-cited-text").textContent,
+      cited: e.querySelector(".qa-cited-text mark").textContent,
+    }));
+    assert.match(card.ref, /^\[44\] C\. Szegedy/);
+    assert.equal(card.count, "Cited 9 times on 5 pages");
+    assert.deepEqual(card.pages, ["p. 1", "p. 1", "p. 2", "p. 2", "p. 6", "p. 6", "p. 6", "p. 11", "p. 12"]);
+    assert.match(card.first, /^Recent evidence \[41, 44\] reveals that network depth/);
+    assert.equal(card.cited, "44");
+    assert.equal(await page.$(".qa-cite-mark"), null);
+
+    // Clicking a location scrolls the PDF to it and marks it; the card stays open.
+    await page.$$eval(".qa-cited-at", (els) => els[2].click());
+    await page.waitForFunction(() => PDFViewerApplication.page === 2, { timeout: 10000 });
+    const marked = () =>
+      page.evaluate(() => {
+        const m = document.querySelector(".qa-cite-mark");
+        if (!m) return null;
+        const r = m.getBoundingClientRect();
+        const under = document.elementsFromPoint(r.x + r.width / 2, r.y + r.height / 2).find((e) => e.matches(".textLayer span"));
+        return { page: m.closest(".page").dataset.pageNumber, text: under?.textContent, onScreen: r.top >= 0 && r.bottom <= innerHeight };
+      });
+    let m = await marked();
+    assert.equal(m.page, "2");
+    assert.ok(m.onScreen, "the marked citation isn't on screen");
+    assert.match(m.text, /44/);
+    assert.equal(await page.$eval(".qa-pop-count", (e) => e.textContent), "3 of 9 · page 2");
+    assert.equal(await page.$eval(".qa-cited-at[aria-current=true] .qa-cited-page", (e) => e.textContent), "p. 2");
+
+    // The arrows and the arrow keys step through them.
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await page.$eval(".qa-pop-count", (e) => e.textContent), "4 of 9 · page 2");
+    await page.$eval(".qa-pop-step:last-child", (b) => b.click());
+    assert.equal(await page.$eval(".qa-pop-count", (e) => e.textContent), "5 of 9 · page 6");
+    await page.waitForFunction(() => PDFViewerApplication.page === 6, { timeout: 10000 });
+    m = await marked();
+    assert.equal(m.page, "6");
+    assert.ok(m.onScreen, "the marked citation isn't on screen");
+    // The marker survives the page re-rendering at another zoom.
+    await page.evaluate(() => (PDFViewerApplication.pdfViewer.currentScaleValue = "1.5"));
+    await page.waitForFunction(() => document.querySelector('.page[data-page-number="6"] .qa-cite-mark'), { timeout: 10000 });
+    await page.evaluate(() => (PDFViewerApplication.pdfViewer.currentScaleValue = "auto"));
+    await page.keyboard.press("Escape");
+    assert.equal(await page.$(".qa-pop"), null);
+    assert.equal(await page.$(".qa-cite-mark"), null);
+    await page.evaluate(() => (PDFViewerApplication.page = 1));
   });
 
   await step("questions are answered and highlighted", async () => {
@@ -888,6 +972,14 @@ try {
     assert.equal(await page.$eval(".qa-pop-count", (e) => e.textContent), "[41] · 1 of 2");
     await page.waitForSelector(".qa-pop .qa-paper-title", { timeout: 10000 });
     assert.equal(await page.$eval(".qa-pop .qa-paper-title", (e) => e.textContent), VGG);
+    await page.keyboard.press("Escape");
+
+    // Bibliography entries list the same places as in the linked copy.
+    const ref = await spanAt("C. Szegedy, W. Liu");
+    await page.mouse.click(ref.x, ref.y);
+    await page.waitForSelector(".qa-pop .qa-cited-at", { timeout: 10000 });
+    assert.equal(await page.$eval(".qa-pop-count", (e) => e.textContent), "Cited 9 times on 5 pages");
+    assert.equal(await page.$eval(".qa-cited-text mark", (e) => e.textContent), "44");
     await page.keyboard.press("Escape");
   });
 

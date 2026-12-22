@@ -6,18 +6,25 @@
 // In PDFs whose citations aren't links, plain-text numbered citations ("[12]")
 // work the same way. For citations cited together ("[2], [50]", "[23]–[25]",
 // "(He et al., 2016; Ma, 2017)") the card steps through the whole group.
+// The other way round, clicking an entry in the references section lists
+// every place the paper cites it; the card steps through them and scrolls
+// the PDF to each.
 
 import {
   citationGroups,
+  citationIndex,
+  entryIndexAt,
   findReferencesStart,
   isCiteDestName,
   isStructuralDestName,
+  looksLikeReference,
   numberedCitations,
   numberedReference,
   pageLines,
   paperQuery,
   parseReference,
   referenceAt,
+  referenceEntries,
 } from "../../lib/references.js";
 import { getSettings } from "../../shared/models.js";
 import { h } from "./dom.js";
@@ -29,6 +36,7 @@ let getDoc; // () => state.doc or null
 let getSource; // () => the PDF's original URL or null
 let enabled = true;
 let pop = null; // { el, anchorEl, kind, step? }
+let mark = null; // { el, page, rect }: the citation the "cited at" card went to
 const cache = new Map(); // JSON query -> Promise<paper|null>
 const citations = new Map(); // JSON destination -> Promise<{ ref, query } | null>
 const CITE_LINK = ".annotationLayer [data-internal-link] a";
@@ -65,6 +73,8 @@ export function initPapers(options) {
     closePop();
     citations.clear();
   });
+  // Re-rendering a page (zoom, rotation) removes the citation marker.
+  app.eventBus.on("pagerendered", ({ pageNumber }) => mark?.page === pageNumber - 1 && placeMark());
 }
 
 // ---------------------------------------------------------------------------
@@ -119,7 +129,11 @@ function onLinkClick(e) {
     if (cite) {
       const members = cite.group.map((n) => ({ dest: { numbered: n }, label: String(n) }));
       showCitation(members, cite.index, cite.anchor).catch(() => {});
+      return;
     }
+    // A click (not a double click) on a bibliography entry lists where it's cited.
+    const ref = e.detail === 1 && getSelection().isCollapsed && referenceUnder(e);
+    if (ref) showCitedAt(ref);
     return;
   }
   e.preventDefault();
@@ -376,6 +390,7 @@ function textRange(el, start, end) {
 let textHover = null; // { span, key } of the citation under the pointer
 let textHoverTimer = null;
 function onTextHover(e) {
+  hoverReference(!e.buttons && e.target.closest?.(".textLayer") ? referenceUnder(e) : null);
   const cite = !e.buttons && e.target.closest?.(".textLayer") ? textCitation(e) : null;
   const key = cite && JSON.stringify(cite.dest);
   if (key === (textHover?.key ?? null)) return;
@@ -389,6 +404,200 @@ function onTextHover(e) {
       .then((c) => c && lookup(c.query))
       .catch(() => {});
   }, 150);
+}
+
+// ---------------------------------------------------------------------------
+// Where a reference is cited
+
+// The bibliography's entries, as referenceEntries gives them, or [].
+function bibliography(doc) {
+  if (!doc.entries) {
+    const start = referencesStart(doc);
+    doc.entries = start ? referenceEntries(doc.pages, start) : [];
+  }
+  return doc.entries;
+}
+
+function linesOf(doc, pageIndex) {
+  doc.lines ??= [];
+  return (doc.lines[pageIndex] ??= pageLines(doc.pages[pageIndex].items));
+}
+
+// The bibliography entry under the pointer, as { index, entry, pageIndex, span }, or null.
+function referenceUnder(e) {
+  const span = e.target.closest?.(TEXT_SPAN);
+  const doc = getDoc();
+  if (!span || !doc) return null;
+  const pageIndex = Number(span.closest(".page")?.dataset.pageNumber) - 1;
+  const entries = bibliography(doc);
+  const items = doc.pages[pageIndex]?.items;
+  if (!entries.length || !items || pageIndex < entries[0].page || pageIndex > entries.at(-1).end.page) return null;
+  const item = spanItem(span, items);
+  if (item == null) return null;
+  const line = linesOf(doc, pageIndex).findIndex((ln) => ln.start <= item && item < ln.end);
+  const index = line < 0 ? -1 : entryIndexAt(entries, pageIndex, line);
+  return index >= 0 && looksLikeReference(entries[index]) ? { index, entry: entries[index], pageIndex, span } : null;
+}
+
+// The text-layer spans of an entry on the pages that are rendered, by page index.
+function entrySpans(doc, entry) {
+  const out = new Map();
+  for (let p = entry.page; p <= entry.end.page; p++) {
+    const layer = app.pdfViewer.getPageView(p)?.textLayer?.div;
+    const items = doc.pages[p].items;
+    const dom = layer ? [...layer.querySelectorAll(TEXT_SPAN)] : [];
+    if (!dom.length || dom.length !== items.filter((it) => it.str !== "").length) continue;
+    const spanOf = [];
+    let next = 0;
+    items.forEach((it, i) => it.str !== "" && (spanOf[i] = dom[next++]));
+    const lines = linesOf(doc, p);
+    const first = p === entry.page ? entry.line : 0;
+    const last = p === entry.end.page ? entry.end.line : lines.length - 1;
+    const spans = [];
+    for (let l = first; l <= last; l++) for (let i = lines[l].start; i < lines[l].end; i++) spanOf[i] && spans.push(spanOf[i]);
+    out.set(p, spans);
+  }
+  return out;
+}
+
+let hoveredRef = null; // { index, spans }
+function hoverReference(ref) {
+  if ((ref?.index ?? null) === (hoveredRef?.index ?? null)) return;
+  hoveredRef?.spans.forEach((s) => s.classList.remove("qa-ref-entry"));
+  hoveredRef = null;
+  if (!ref) return;
+  const doc = getDoc();
+  const spans = [...entrySpans(doc, ref.entry).values()].flat();
+  spans.forEach((s) => s.classList.add("qa-ref-entry"));
+  hoveredRef = { index: ref.index, spans };
+  citedAt(doc).catch(() => {}); // likely to be clicked
+}
+
+// Every entry's citations (citationIndex), computed once per document.
+function citedAt(doc) {
+  doc.citedAt ??= (async () => {
+    const pdf = app.pdfDocument;
+    const targets = new Map(); // JSON destination -> Promise<{ page, left, top } | null>
+    const target = (dest) => {
+      const key = JSON.stringify(dest);
+      if (!targets.has(key)) {
+        targets.set(
+          key,
+          (async () => {
+            const explicit = typeof dest === "string" ? await pdf.getDestination(dest) : dest;
+            if (!Array.isArray(explicit)) return null;
+            const page = Number.isInteger(explicit[0]) ? explicit[0] : await pdf.getPageIndex(explicit[0]);
+            const [left, top] = destPoint(explicit);
+            return { page, left, top };
+          })().catch(() => null),
+        );
+      }
+      return targets.get(key);
+    };
+    const links = [];
+    for (let p = 0; p < pdf.numPages; p++) {
+      const annotations = await (await pdf.getPage(p + 1)).getAnnotations();
+      for (const a of annotations) {
+        if (a.subtype !== "Link" || a.dest == null || a.url || isStructuralDestName(a.dest)) continue;
+        const t = await target(a.dest);
+        if (t) links.push({ page: p, rect: a.rect, target: t });
+      }
+    }
+    return citationIndex(doc.pages, links).entries;
+  })();
+  doc.citedAt.catch(() => (doc.citedAt = null)); // worth retrying
+  return doc.citedAt;
+}
+
+// The card for a clicked bibliography entry: every place it's cited, to step
+// through. Going to one scrolls the PDF there, marks it and moves the card
+// next to it.
+function showCitedAt({ index, entry, pageIndex, span }) {
+  const doc = getDoc();
+  const found = entrySpans(doc, entry).get(pageIndex);
+  const spans = found?.length ? found : [span];
+  const rect = () => {
+    const rs = spans.map((s) => s.getBoundingClientRect());
+    const box = { left: Math.min(...rs.map((r) => r.left)), top: Math.min(...rs.map((r) => r.top)), right: Math.max(...rs.map((r) => r.right)), bottom: Math.max(...rs.map((r) => r.bottom)) };
+    return { ...box, width: box.right - box.left, height: box.bottom - box.top };
+  };
+  const anchor = { getBoundingClientRect: rect, contains: (node) => spans.some((s) => s.contains(node)) };
+  openPop(anchor, "citedAt", () => {
+    const root = h("div", { class: "qa-pop-body" }, h("p", { class: "qa-pop-ref" }, entry.text));
+    const status = h("p", { class: "qa-pop-note qa-muted" }, "Finding where it's cited…");
+    root.append(status);
+    citedAt(doc).then(
+      (entries) => pop?.el.contains(root) && status.replaceWith(citedAtList(entries[index]?.citations ?? [])),
+      () => (status.textContent = "Couldn't read this PDF's citations."),
+    );
+    return root;
+  });
+}
+
+function citedAtList(cites) {
+  if (!cites.length) return h("p", { class: "qa-pop-note qa-muted" }, "This reference isn't cited anywhere in the text that Paper Q&A can find.");
+  const pages = new Set(cites.map((c) => c.page)).size;
+  const summary = `Cited ${cites.length === 1 ? "once" : `${cites.length} times`}${pages > 1 ? ` on ${pages} pages` : ""}`;
+  const counter = h("span", { class: "qa-pop-count", "aria-live": "polite" }, summary);
+  const stepButton = (d, text, title) =>
+    h("button", { class: "qa-pop-step", type: "button", title, "aria-label": title, onclick: () => go(current + d) }, text);
+  const prev = stepButton(-1, "‹", "Previous citation (←)");
+  const next = stepButton(1, "›", "Next citation (→)");
+  const items = cites.map((c, i) =>
+    h(
+      "li",
+      {},
+      h(
+        "button",
+        { class: "qa-cited-at", type: "button", title: `Go to this citation on page ${c.page + 1}`, onclick: () => go(i) },
+        h("span", { class: "qa-cited-page" }, `p. ${c.page + 1}`),
+        h("span", { class: "qa-cited-text" }, c.snippet.before, h("mark", {}, c.snippet.text), c.snippet.after),
+      ),
+    ),
+  );
+  let current = -1;
+  const update = () => {
+    prev.disabled = current <= 0;
+    next.disabled = current >= cites.length - 1;
+    items.forEach((li, i) => li.firstChild.setAttribute("aria-current", String(i === current)));
+    if (current >= 0) counter.textContent = `${current + 1} of ${cites.length} · page ${cites[current].page + 1}`;
+  };
+  const go = (i) => {
+    if (i < 0 || i >= cites.length) return;
+    current = i;
+    update();
+    items[i].scrollIntoView({ block: "nearest" });
+    goToCitation(cites[i]);
+  };
+  pop.step = (d) => go(current + d);
+  update();
+  return h("div", {}, h("div", { class: "qa-pop-nav" }, prev, counter, next), h("ol", { class: "qa-cited-list" }, items));
+}
+
+// Scroll the PDF to a citation, mark it, and move the card next to it.
+function goToCitation(c) {
+  mark?.el.remove();
+  mark = { el: h("div", { class: "qa-cite-mark" }), page: c.page, rect: c.rect };
+  if (!placeMark()) return;
+  mark.el.scrollIntoView({ block: "center", inline: "nearest" });
+  pop.anchorEl = mark.el;
+  place();
+}
+
+// Put the marker on its page, sized in percent so zooming keeps it in place.
+function placeMark() {
+  const pv = app.pdfViewer.getPageView(mark.page);
+  if (!pv) return false;
+  const { width, height } = pv.viewport;
+  const [x1, y1] = pv.viewport.convertToViewportPoint(mark.rect[0], mark.rect[1]);
+  const [x2, y2] = pv.viewport.convertToViewportPoint(mark.rect[2], mark.rect[3]);
+  const pct = (v, of) => `${(v / of) * 100}%`;
+  mark.el.style.setProperty("left", pct(Math.min(x1, x2) - 2, width));
+  mark.el.style.setProperty("top", pct(Math.min(y1, y2) - 2, height));
+  mark.el.style.setProperty("width", pct(Math.abs(x2 - x1) + 4, width));
+  mark.el.style.setProperty("height", pct(Math.abs(y2 - y1) + 4, height));
+  if (mark.el.parentNode !== pv.div) pv.div.append(mark.el);
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -432,7 +641,8 @@ async function showInfo() {
 
 function openPop(anchorEl, kind, render) {
   closePop();
-  const el = h("div", { class: "qa-pop", role: "dialog", "aria-label": kind === "info" ? "Paper info" : "Cited paper" });
+  const label = { info: "Paper info", citedAt: "Where this reference is cited" }[kind] ?? "Cited paper";
+  const el = h("div", { class: "qa-pop", role: "dialog", "aria-label": label });
   pop = { el, anchorEl, kind };
   if (kind === "info") infoButton?.setAttribute("aria-expanded", "true");
   document.body.append(el);
@@ -459,6 +669,8 @@ function place() {
 }
 
 function closePop() {
+  mark?.el.remove();
+  mark = null;
   if (!pop) return;
   pop.el.remove();
   if (pop.kind === "info") infoButton?.setAttribute("aria-expanded", "false");
