@@ -1,6 +1,7 @@
 // Tests lib/references.js: unit cases for reference parsing and paper ids,
 // then every citation link in real PDFs. Each citation's destination must
-// lead to the text of its bibliography entry, which must yield a lookup query.
+// lead to the text of its bibliography entry, which must yield a lookup query,
+// and every entry must list the places it is cited, with or without links.
 // Also tests background/scholar.js's lookups against a fake fetch (no
 // network): source racing, fallbacks and picking a paper's published version.
 //
@@ -13,15 +14,21 @@ import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { lookupPaper } from "../background/scholar.js";
 import {
   citationGroups,
+  citationIndex,
+  citationSnippet,
+  entryIndexAt,
   findReferencesStart,
   idsFromUrl,
   isCiteDestName,
+  isStructuralDestName,
   numberedCitations,
   numberedReference,
   pageLines,
   paperQuery,
   parseReference,
   referenceAt,
+  referenceEntries,
+  textInRect,
   titleFits,
 } from "../lib/references.js";
 
@@ -175,6 +182,89 @@ await check("groups citation links cited together", () => {
   ]);
 });
 
+await check("splits the bibliography into entries and stops at an appendix", () => {
+  const pages = [
+    { items: [item("Body text.", 57, 700)] },
+    {
+      items: [
+        item("References", 57, 760),
+        item("[1] A. Nautsch. ASVspoof 2019: spoofing", 57, 740),
+        item("countermeasures. T-BIOM, 2021.", 72, 729),
+        item("[2] J. Yamagishi. ASVspoof 2021. In Proc. Workshop, 2021.", 57, 718),
+        item("[3] K. He. Deep residual learning. In CVPR, 2016.", 57, 707),
+        item("7", 300, 40),
+      ],
+    },
+    {
+      items: [
+        item("[4] Y. LeCun. Gradient-based learning. Proc. IEEE, 1998.", 57, 760),
+        item("A Appendix", 57, 720),
+        item("More text that isn't a reference, from 2020.", 57, 700),
+      ],
+    },
+  ];
+  const entries = referenceEntries(pages, findReferencesStart(pages));
+  assert.deepEqual(
+    entries.map((e) => [e.n, e.page, e.line, e.end.page, e.end.line]),
+    [
+      [1, 1, 1, 1, 2],
+      [2, 1, 3, 1, 3],
+      [3, 1, 4, 1, 4],
+      [4, 2, 0, 2, 0],
+    ],
+  );
+  assert.equal(entries[0].text, "[1] A. Nautsch. ASVspoof 2019: spoofing countermeasures. T-BIOM, 2021.");
+  assert.equal(entryIndexAt(entries, 1, 2), 0);
+  assert.equal(entryIndexAt(entries, 2, 0), 3);
+  assert.equal(entryIndexAt(entries, 2, 1), -1);
+});
+
+await check("finds the text under a link and the sentence around it", () => {
+  // "(He et al., 2016)": a link box over "He et al., 2016" whose estimated
+  // ends fall inside "(" and ")".
+  const items = [item("Earlier work used it. Residual nets (He et al., 2016) train", 57, 700), item("well, as shown in Fig. 3. More text.", 57, 688)];
+  const span = textInRect(items, [57 + 36 * 5 - 2, 699, 57 + 52 * 5 + 2, 709]);
+  assert.equal(items[0].str.slice(span.from.offset, span.to.offset), "He et al., 2016");
+  assert.deepEqual(citationSnippet(items, span.from, span.to), {
+    before: "Residual nets (",
+    text: "He et al., 2016",
+    after: ") train well, as shown in Fig. 3.",
+  });
+});
+
+await check("lists where each entry is cited, from links and from plain text", () => {
+  const pages = [
+    {
+      items: [
+        item("Deep nets [1, 2] are hard to train. Later [1]–[3] fixed", 57, 700),
+        item("this; see He et al. for details.", 57, 688),
+      ],
+    },
+    {
+      items: [
+        item("References", 57, 760),
+        item("[1] A. Author. First paper. In CVPR, 2015.", 57, 740),
+        item("[2] B. Author. Second paper. In ICCV, 2017.", 57, 729),
+        item("[3] C. Author. Third paper. In NeurIPS, 2019.", 57, 718),
+      ],
+    },
+  ];
+  // Without links, the plain-text numbers count; "[1]–[3]" also cites 2.
+  const plain = citationIndex(pages).entries;
+  assert.deepEqual(
+    plain.map((e) => e.citations.map((c) => `${c.snippet.before}<${c.snippet.text}>`)),
+    [["Deep nets [<1>", "Later [<1>"], ["Deep nets [1, <2>", "Later [<1]–[3>"], ["Later [1]–[<3>"]],
+  );
+  // A link to entry 3 over "He et al." makes the page a linked one: only links count there.
+  const x = 57 + 9 * 5;
+  const links = [{ page: 0, rect: [x, 687, x + 9 * 5, 697], target: { page: 1, left: 57, top: 728 } }];
+  const linked = citationIndex(pages, links).entries;
+  assert.deepEqual(
+    linked.map((e) => e.citations.map((c) => [c.page, c.snippet.text, c.snippet.after])),
+    [[], [], [[0, "He et al", ". for details."]]],
+  );
+});
+
 // --- Lookups, with every API faked -------------------------------------------
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -283,10 +373,12 @@ const EXPECT = {
   "1512.03385.pdf": {
     paper: { arxiv: "1512.03385", title: "Deep Residual Learning for Image Recognition" },
     "cite.Simonyan2015": "Very deep convolutional networks for large-scale image recognition",
+    citedAt: { "C. Szegedy, W. Liu": [1, 1, 2, 2, 6, 6, 6, 11, 12] },
   },
   "1810.04805.pdf": {
     paper: { arxiv: "1810.04805", title: "BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding" },
     "cite.mikolov-etal:2013": "Distributed representations of words and phrases and their compositionality",
+    citedAt: { "Rami Al-Rfou": [8], "Kevin Clark, Minh-Thang Luong": [9] },
   },
   "2005.14165.pdf": {
     paper: { arxiv: "2005.14165", title: "Language Models are Few-Shot Learners" },
@@ -297,11 +389,18 @@ for (const file of files) {
   const pdf = await getDocument({ data: new Uint8Array(await readFile(file)), isEvalSupported: false, verbosity: 0 }).promise;
   const pages = [];
   const names = new Set();
+  const links = []; // every internal link, resolved like the viewer does
   for (let p = 1; p <= pdf.numPages; p++) {
     const page = await pdf.getPage(p);
     const tc = await page.getTextContent({ includeMarkedContent: true, disableNormalization: true });
     pages.push({ items: tc.items.filter((it) => it.str !== undefined) });
-    for (const a of await page.getAnnotations()) if (isCiteDestName(a.dest)) names.add(a.dest);
+    for (const a of await page.getAnnotations()) {
+      if (isCiteDestName(a.dest)) names.add(a.dest);
+      if (a.subtype !== "Link" || a.dest == null || a.url || isStructuralDestName(a.dest)) continue;
+      const dest = typeof a.dest === "string" ? await pdf.getDestination(a.dest) : a.dest;
+      if (dest?.[1]?.name !== "XYZ") continue;
+      links.push({ page: p - 1, rect: a.rect, target: { page: Number.isInteger(dest[0]) ? dest[0] : await pdf.getPageIndex(dest[0]), left: dest[2], top: dest[3] } });
+    }
   }
   const refs = new Map();
   for (const name of names) {
@@ -323,15 +422,36 @@ for (const file of files) {
     const long = [...refs].filter(([, r]) => r.text.length > 450);
     assert.deepEqual(long.map(([n, r]) => `${n}: ${r.text}`), [], "suspiciously long references");
     for (const [name, title] of Object.entries(expect)) {
-      if (name === "paper") continue;
+      if (name === "paper" || name === "citedAt") continue;
       assert.equal(refs.get(name)?.query.title, title, name);
     }
+  });
+
+  // Where each entry is cited.
+  const { entries } = citationIndex(pages, links);
+  await check(`${basename(file)}: lists where each of its ${entries.length} references is cited`, () => {
+    const refEntries = entries.filter((e) => e.text.length > 30 && /\b(1[89]|20)\d{2}/.test(e.text));
+    assert.ok(refEntries.length > 40, `only ${refEntries.length} entries found`);
+    // The entries are the ones citation links lead to.
+    const texts = [...refs.values()].map((r) => r.text);
+    assert.deepEqual(texts.filter((t) => !entries.some((e) => e.text.startsWith(t))), [], "linked references missing from the entries");
+    assert.deepEqual(refEntries.filter((e) => !e.citations.length).map((e) => e.text), [], "references cited nowhere");
+    for (const [needle, pagesCited] of Object.entries(expect.citedAt ?? {})) {
+      const entry = entries.find((e) => e.text.includes(needle));
+      assert.deepEqual(entry?.citations.map((c) => c.page + 1), pagesCited, needle);
+    }
+    for (const e of entries) for (const c of e.citations) assert.ok(c.snippet.text.trim(), `empty citation text for ${e.text}`);
   });
 
   // The same paper with its links stripped: plain-text numbered citations
   // ("[41]") must lead to the same entries.
   const refsStart = findReferencesStart(pages);
   if (!numberedReference(pages, 1, refsStart)) continue; // author-year bibliography
+  await check(`${basename(file)}: lists the same citations from plain-text numbers as from links`, () => {
+    const plain = citationIndex(pages).entries;
+    const count = (list) => list.map((e) => `${e.text.slice(0, 40)}: ${e.citations.map((c) => c.page + 1).join(" ")}`);
+    assert.deepEqual(count(plain), count(entries));
+  });
   const refsItem = pageLines(pages[refsStart.page].items)[refsStart.line].start;
   const numbers = new Set(
     pages
