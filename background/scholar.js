@@ -12,7 +12,7 @@
 //
 // Found papers are cached in chrome.storage.local for a week.
 
-import { titleFits } from "../lib/references.js";
+import { cvfMainPaper, cvfSupplement, titleFits } from "../lib/references.js";
 
 const S2 = "https://api.semanticscholar.org/graph/v1";
 const CROSSREF = "https://api.crossref.org/works";
@@ -78,6 +78,37 @@ export async function lookupPaper(query, { apiKey = "", signal, storage = chrome
   ]);
   if (paper) storage.set({ [key]: { at: Date.now(), paper } }).catch(() => {});
   return paper;
+}
+
+/**
+ * The main paper's PDF URL for a supplementary-material PDF whose citations
+ * use the main paper's bibliography, or null. Only CVF's open access site
+ * splits them, and its proceedings search finds the main paper. Found URLs
+ * are cached for a week.
+ */
+export async function mainPaperUrl(url, { signal, storage = chrome.storage.local } = {}) {
+  const supplement = cvfSupplement(url);
+  if (!supplement) return null;
+  const key = `main:${url}`;
+  const hit = (await storage.get(key).catch(() => ({})))[key];
+  if (hit && Date.now() - hit.at < CACHE_DAYS * 864e5) return hit.url;
+  const name = "CVF open access";
+  let res;
+  try {
+    const timeout = AbortSignal.timeout(TIMEOUT);
+    res = await fetch(`https://openaccess.thecvf.com/${supplement.conference}`, {
+      method: "POST",
+      body: new URLSearchParams({ query: supplement.query }),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+  } catch (e) {
+    if (e?.name === "TimeoutError") throw new ScholarError("timeout", `${name} didn't answer in time.`);
+    throw new ScholarError("network", `Couldn't reach ${name} (${e.message}).`);
+  }
+  if (!res.ok) throw new ScholarError("server", `${name} returned HTTP ${res.status}.`);
+  const found = cvfMainPaper(await res.text(), supplement);
+  if (found) storage.set({ [key]: { at: Date.now(), url: found } }).catch(() => {});
+  return found;
 }
 
 // The first source to find the paper wins. If none does, "not found" beats

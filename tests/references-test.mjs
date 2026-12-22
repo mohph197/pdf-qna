@@ -11,11 +11,13 @@ import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
 import { basename } from "node:path";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
-import { lookupPaper } from "../background/scholar.js";
+import { lookupPaper, mainPaperUrl } from "../background/scholar.js";
 import {
   citationGroups,
   citationIndex,
   citationSnippet,
+  cvfMainPaper,
+  cvfSupplement,
   entryIndexAt,
   findReferencesStart,
   idsFromUrl,
@@ -365,6 +367,58 @@ await check("found papers are cached", async () => {
   const calls = fakeFetch([]);
   assert.equal((await lookupPaper({ title: RESNET, context: RESNET }, { storage })).title, RESNET);
   assert.deepEqual(calls, []);
+});
+
+// CVF serves supplements apart from their papers, under a shortened name.
+const SUPPLEMENT = "https://openaccess.thecvf.com/content/CVPR2023/supplemental/Cherti_Reproducible_Scaling_Laws_CVPR_2023_supplemental.pdf";
+const MAIN = "https://openaccess.thecvf.com/content/CVPR2023/papers/Cherti_Reproducible_Scaling_Laws_for_Contrastive_Language-Image_Learning_CVPR_2023_paper.pdf";
+const listing = (paper, supplement) =>
+  `<dt class="ptitle"><br><a href="/content/CVPR2023/html/${paper}_CVPR_2023_paper.html">T</a></dt>\n<dd>[<a href="/content/CVPR2023/papers/${paper}_CVPR_2023_paper.pdf">pdf</a>]` +
+  (supplement ? `\n[<a href="/content/CVPR2023/supplemental/${supplement}_CVPR_2023_supplemental.pdf">supp</a>]` : "") +
+  "</dd>\n";
+const SEARCH_PAGE =
+  "<html><body><dl>" +
+  listing("Tian_ResFormer_Scaling_ViTs_With_Multi-Resolution_Training", "Tian_ResFormer_Scaling_ViTs") +
+  listing("Cherti_Reproducible_Scaling_Laws_for_Contrastive_Language-Image_Learning", "Cherti_Reproducible_Scaling_Laws") +
+  listing("Cherti_Reproducible_Scaling_Laws_Again", null) +
+  "</dl></body></html>";
+
+await check("recognizes CVF supplements and finds their main paper", () => {
+  assert.deepEqual(cvfSupplement(SUPPLEMENT), {
+    conference: "CVPR2023",
+    path: "/content/CVPR2023/supplemental/Cherti_Reproducible_Scaling_Laws_CVPR_2023_supplemental.pdf",
+    prefix: "Cherti_Reproducible_Scaling_Laws",
+    query: "Reproducible Scaling Laws",
+  });
+  assert.equal(cvfSupplement("https://openaccess.thecvf.com/content/WACV2024/supplemental/Stojnic_Training_Ensembles_With_WACV_2024_supplemental.pdf").query, "Training Ensembles With");
+  assert.equal(cvfSupplement(MAIN), null);
+  assert.equal(cvfSupplement("https://openaccess.thecvf.com/content/CVPR2023/supplemental/Liu_SynthVSR_Scaling_Up_CVPR_2023_supplemental.zip"), null);
+  assert.equal(cvfSupplement("https://example.org/content/CVPR2023/supplemental/A_B_CVPR_2023_supplemental.pdf"), null);
+  assert.equal(cvfSupplement("not a url"), null);
+  // The paper listed with the supplement, not another one with the same prefix.
+  assert.equal(cvfMainPaper(SEARCH_PAGE, cvfSupplement(SUPPLEMENT)), MAIN);
+  // Without the supplement listed, only a single paper with its prefix will do.
+  const unlisted = SEARCH_PAGE.replace(/\[<a href="[^"]*Cherti[^"]*supplemental\.pdf">supp<\/a>\]/, "");
+  assert.equal(cvfMainPaper(unlisted, cvfSupplement(SUPPLEMENT)), null);
+  assert.equal(cvfMainPaper(unlisted.replace(/Cherti_Reproducible_Scaling_Laws_Again/g, "Other_Paper"), cvfSupplement(SUPPLEMENT)), MAIN);
+  assert.equal(cvfMainPaper("<html></html>", cvfSupplement(SUPPLEMENT)), null);
+});
+
+await check("the main paper's URL comes from the proceedings search, and is cached", async () => {
+  const storage = memory();
+  let request;
+  globalThis.fetch = async (url, init) => {
+    request = { url, method: init?.method, query: new URLSearchParams(String(init?.body)).get("query") };
+    return new Response(SEARCH_PAGE, { headers: { "content-type": "text/html" } });
+  };
+  assert.equal(await mainPaperUrl(SUPPLEMENT, { storage }), MAIN);
+  assert.deepEqual(request, { url: "https://openaccess.thecvf.com/CVPR2023", method: "POST", query: "Reproducible Scaling Laws" });
+  const calls = fakeFetch([]);
+  assert.equal(await mainPaperUrl(SUPPLEMENT, { storage }), MAIN);
+  assert.equal(await mainPaperUrl("https://arxiv.org/pdf/1512.03385", { storage }), null);
+  assert.deepEqual(calls, []);
+  fakeFetch([["https://openaccess.thecvf.com/", () => new Response("", { status: 503 })]]);
+  await assert.rejects(mainPaperUrl(SUPPLEMENT, { storage: memory() }), { code: "server" });
 });
 
 // Every cite.* destination linked from a paper, resolved like the viewer does.
