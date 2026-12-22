@@ -2,6 +2,18 @@
 
 All notable changes to Paper Q&A are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.7.0](https://github.com/mohph197/pdf-qna/compare/v1.6.1...v1.7.0) (2026-12-22)
+
+
+### Features
+
+* **viewer:** show where a reference is cited when its bibliography entry is clicked ([#31](https://github.com/mohph197/pdf-qna/issues/31)) ([bbe2105](https://github.com/mohph197/pdf-qna/commit/bbe2105c9b5d63ffbc557a15419acb4d01f4a6eb))
+
+
+### Bug Fixes
+
+* **viewer:** make citations clickable in CVF supplementary-material PDFs ([#33](https://github.com/mohph197/pdf-qna/issues/33)) ([261099a](https://github.com/mohph197/pdf-qna/commit/261099ac8d217535e3abb6865fb43d1b4d08983b))
+
 ## [1.6.1](https://github.com/mohph197/pdf-qna/compare/v1.6.0...v1.6.1) (2026-12-17)
 
 
