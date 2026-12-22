@@ -6,6 +6,8 @@
 // In PDFs whose citations aren't links, plain-text numbered citations ("[12]")
 // work the same way. For citations cited together ("[2], [50]", "[23]–[25]",
 // "(He et al., 2016; Ma, 2017)") the card steps through the whole group.
+// Supplementary material that CVF serves as a PDF of its own has no
+// bibliography; its numbered citations are looked up in the main paper's.
 // The other way round, clicking an entry in the references section lists
 // every place the paper cites it; the card steps through them and scrolls
 // the PDF to each.
@@ -13,6 +15,7 @@
 import {
   citationGroups,
   citationIndex,
+  cvfSupplement,
   entryIndexAt,
   findReferencesStart,
   isCiteDestName,
@@ -123,12 +126,21 @@ function citationDest(target) {
 function onLinkClick(e) {
   if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
   const link = citationDest(e.target);
+  if (link && isSupplement(getDoc())) {
+    // Its citation links point into the main paper, which isn't this file.
+    // Other links (to its own figures and tables) keep their usual behavior.
+    const cite = linkTextCitation(link);
+    if (!cite) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    showCitation(numberedMembers(cite.group), cite.index, link.a).catch(() => {});
+    return;
+  }
   if (!link) {
     // Plain text has no default action to replace; a drag selects text.
     const cite = getSelection().isCollapsed && textCitation(e);
     if (cite) {
-      const members = cite.group.map((n) => ({ dest: { numbered: n }, label: String(n) }));
-      showCitation(members, cite.index, cite.anchor).catch(() => {});
+      showCitation(numberedMembers(cite.group), cite.index, cite.anchor).catch(() => {});
       return;
     }
     // A click (not a double click) on a bibliography entry lists where it's cited.
@@ -154,17 +166,37 @@ function onLinkHover(e) {
   // A short dwell, so sweeping the pointer across a page doesn't look up
   // every citation it crosses.
   hoverTimer = setTimeout(() => {
-    resolveCitation(link.dest)
+    const cite = isSupplement(getDoc()) ? linkTextCitation(link) : null;
+    resolveCitation(cite ? { numbered: cite.group[cite.index] } : link.dest)
       .then((cite) => cite && lookup(cite.query))
       .catch(() => {});
   }, 150);
 }
 
+const numberedMembers = (group) => group.map((n) => ({ dest: { numbered: n }, label: String(n) }));
+
 // Show the card for members[index], a citation in a group of citations
 // ([{ dest, label? }]) that the card can step through.
 async function showCitation(members, index, linkEl) {
   const { dest } = members[index];
-  const cite = await resolveCitation(dest);
+  const pending = resolveCitation(dest);
+  if (dest.numbered && isSupplement(getDoc())) {
+    // Reading the main paper's references takes a moment the first time.
+    const quick = await Promise.race([pending.then(() => true, () => true), new Promise((r) => setTimeout(() => r(false), 100))]);
+    if (!quick) openPop(linkEl, "cite", () => h("p", { class: "qa-pop-note qa-muted" }, "Reading the main paper's references…"));
+    const shown = pop;
+    const cite = await pending.catch((e) => e);
+    if (pop !== shown) return; // closed, or replaced by another card, meanwhile
+    if (!cite?.ref) {
+      const message =
+        cite instanceof Error
+          ? `This PDF is supplementary material without references of its own, and ${cite.message}.`
+          : `[${dest.numbered}] isn't in the main paper's references.`;
+      openPop(linkEl, "cite", () => h("p", { class: "qa-pop-note qa-muted" }, message));
+      return;
+    }
+  }
+  const cite = await pending;
   // Other links (to a section, figure or footnote) keep their usual behavior.
   if (!cite) {
     app.pdfLinkService.goToDestination(dest);
@@ -185,10 +217,18 @@ function citationCard(entries, index) {
   const card = (entry) =>
     paperCard(entry.cite.query, {
       reference: entry.cite.ref.text,
-      goToReference: () => {
-        closePop();
-        app.pdfLinkService.goToDestination(entry.cite.goTo ?? entry.dest);
-      },
+      ...(entry.cite.inMainPaper
+        ? {
+            // The entry is in another PDF: open it there, in a new tab.
+            goToReference: () => window.open(`${viewerFor(entry.cite.inMainPaper.url)}#page=${entry.cite.inMainPaper.page + 1}`, "_blank", "noreferrer"),
+            goToLabel: "Open in the main paper ↗",
+          }
+        : {
+            goToReference: () => {
+              closePop();
+              app.pdfLinkService.goToDestination(entry.cite.goTo ?? entry.dest);
+            },
+          }),
     });
   if (entries.length < 2) return card(entries[0]);
 
@@ -215,10 +255,12 @@ function citationCard(entries, index) {
   return h("div", {}, h("div", { class: "qa-pop-nav" }, prev, counter, next), body);
 }
 
-// The group of citation links cited together with `link` ("[2], [50]",
-// "[23]–[25]"), as { members: [{ dest, label }], index }, or null. Works from
-// the text layer: the text inside each link and the text between links.
-function linkGroup(link) {
+// The text a few lines around a link, in reading order, as { segments, self,
+// links }: links are the page's citation links, segments are [{ text, key? }]
+// with key the index in links of the link a character lies in, and self is
+// `link`'s index. Null when
+// the text layer isn't there. Works from the text layer's character boxes.
+function linkSegments(link) {
   const pageDiv = link.a.closest(".page");
   const spans = [...(pageDiv?.querySelectorAll(TEXT_SPAN) ?? [])];
   if (!spans.length) return null;
@@ -233,8 +275,6 @@ function linkGroup(link) {
   const near = spanRects.flatMap((r, i) => (overlaps(r, links[self].rect) ? [i] : []));
   if (!near.length) return null;
 
-  // The text a few lines around the link, in reading order, split into the
-  // characters inside each link and the rest.
   const segments = [];
   for (let i = Math.max(0, near[0] - 30); i < Math.min(spans.length, near.at(-1) + 31); i++) {
     const text = spans[i].textContent;
@@ -251,6 +291,15 @@ function linkGroup(link) {
     }
     if (eol) segments.push({ text: eol });
   }
+  return { segments, self, links };
+}
+
+// The group of citation links cited together with `link` ("[2], [50]",
+// "[23]–[25]"), as { members: [{ dest, label }], index }, or null.
+function linkGroup(link) {
+  const around = linkSegments(link);
+  if (!around) return null;
+  const { segments, self, links } = around;
   const group = citationGroups(segments).find((g) => g.some((m) => m.key === self));
   if (!group || group.length < 2) return null;
   return {
@@ -259,9 +308,34 @@ function linkGroup(link) {
   };
 }
 
+// The numbered citation ("[34]", or a number in "[19, 27, 49]") written in
+// the text a link covers, as { group, index } like numberedCitations gives,
+// or null. A supplement's links point into its main paper, so their text is
+// all there is to go on.
+function linkTextCitation(link) {
+  const around = linkSegments(link);
+  if (!around) return null;
+  let text = "";
+  let from = -1;
+  let to = -1;
+  for (const seg of around.segments) {
+    if (seg.key === around.self) {
+      if (from < 0) from = text.length;
+      to = text.length + seg.text.length;
+    }
+    text += seg.text;
+  }
+  const cite = from < 0 ? null : numberedCitations([{ str: text }]).find((c) => c.start < to && from < c.end);
+  return cite ? { group: cite.group, index: cite.index } : null;
+}
+
 function resolveCitation(dest) {
   const key = JSON.stringify(dest);
-  if (!citations.has(key)) citations.set(key, findCitation(dest));
+  if (!citations.has(key)) {
+    const p = findCitation(dest);
+    citations.set(key, p);
+    p.catch(() => citations.get(key) === p && citations.delete(key)); // worth retrying
+  }
   return citations.get(key);
 }
 
@@ -270,6 +344,12 @@ function resolveCitation(dest) {
 async function findCitation(dest) {
   const pdf = app.pdfDocument;
   const doc = getDoc();
+  if (dest.numbered && isSupplement(doc)) {
+    const main = await mainPaper(doc);
+    const ref = numberedRef(main, dest.numbered);
+    if (!ref) return null;
+    return { ref, query: { ...parseReference(ref.text), context: ref.text }, inMainPaper: { url: main.url, page: ref.page } };
+  }
   if (dest.numbered) {
     const ref = numberedRef(doc, dest.numbered);
     if (!ref) return null;
@@ -314,6 +394,45 @@ function destPoint(explicit) {
 }
 
 // ---------------------------------------------------------------------------
+// Supplementary material in a PDF of its own
+
+// Whether the open PDF is supplementary material whose citations number the
+// main paper's bibliography: it has no references section, and it comes from
+// a site that serves supplements apart from their papers (CVF's).
+function isSupplement(doc) {
+  return !!doc && !referencesStart(doc) && !!cvfSupplement(getSource() ?? "");
+}
+
+// The main paper's text, as { url, pages }, read once per document. Rejects
+// with the end of a sentence saying what went wrong.
+function mainPaper(doc) {
+  doc.mainPaper ??= (async () => {
+    const res = await chrome.runtime.sendMessage({ type: "findMainPaper", url: getSource() });
+    if (!res?.ok) throw new Error(`its main paper couldn't be looked up (${res?.error?.message ?? "no answer"})`);
+    if (!res.url) throw new Error("its main paper wasn't found");
+    let task;
+    try {
+      const r = await fetch(res.url, { credentials: "include" });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      task = globalThis.pdfjsLib.getDocument({ data: new Uint8Array(await r.arrayBuffer()) });
+      const pdf = await task.promise;
+      const pages = [];
+      for (let p = 1; p <= pdf.numPages; p++) {
+        const tc = await (await pdf.getPage(p)).getTextContent({ includeMarkedContent: true, disableNormalization: true });
+        pages.push({ items: tc.items.filter((it) => it.str !== undefined) });
+      }
+      return { url: res.url, pages };
+    } catch (e) {
+      throw new Error(`its main paper couldn't be read (${e.message})`);
+    } finally {
+      task?.destroy().catch(() => {});
+    }
+  })();
+  doc.mainPaper.catch(() => (doc.mainPaper = null)); // worth retrying
+  return doc.mainPaper;
+}
+
+// ---------------------------------------------------------------------------
 // Unlinked numbered citations
 
 function numberedRef(doc, n) {
@@ -345,10 +464,12 @@ function textCitation(e) {
   const pageDiv = span.closest(".page");
   const pageIndex = Number(pageDiv?.dataset.pageNumber) - 1;
   const refsStart = referencesStart(doc);
+  // A supplement's citations are all in the main paper's bibliography.
+  const supplement = isSupplement(doc);
   const items = doc.pages[pageIndex]?.items;
-  if (!refsStart || !items || pageIndex > refsStart.page) return null;
+  if ((!refsStart && !supplement) || !items || (refsStart && pageIndex > refsStart.page)) return null;
   const item = spanItem(span, items);
-  if (item == null || (pageIndex === refsStart.page && item >= refsStart.item)) return null;
+  if (item == null || (refsStart && pageIndex === refsStart.page && item >= refsStart.item)) return null;
 
   const pos = document.caretPositionFromPoint(e.clientX, e.clientY);
   if (!pos || !span.contains(pos.offsetNode)) return null;
@@ -359,8 +480,8 @@ function textCitation(e) {
   doc.textCites ??= [];
   doc.textCites[pageIndex] ??= numberedCitations(items);
   const cite = doc.textCites[pageIndex].find((c) => c.item === item && c.start <= offset && offset <= c.end);
-  if (!cite || !numberedRef(doc, cite.n)) return null;
-  if ([...pageDiv.querySelectorAll(CITE_LINK)].some((a) => citationDest(a))) return null;
+  if (!cite) return null;
+  if (!supplement && (!numberedRef(doc, cite.n) || [...pageDiv.querySelectorAll(CITE_LINK)].some((a) => citationDest(a)))) return null;
 
   const range = textRange(span, cite.start, cite.end);
   const rect = range.getBoundingClientRect();
@@ -685,11 +806,11 @@ const scholarSearch = (q) => `https://scholar.google.com/scholar?q=${encodeURICo
 const viewerFor = (pdfUrl) => `${VIEWER}?src=${encodeURIComponent(pdfUrl)}`;
 const link = (href, text, title) => h("a", { href, target: "_blank", rel: "noreferrer", title }, text);
 
-function paperCard(query, { reference, goToReference, fallbackTitle } = {}) {
+function paperCard(query, { reference, goToReference, goToLabel = "Go to reference ↓", fallbackTitle } = {}) {
   const root = h("div", { class: "qa-pop-body" });
   const refBlock = reference ? h("p", { class: "qa-pop-ref" }, reference) : null;
   const footer = goToReference
-    ? h("div", { class: "qa-pop-actions" }, h("button", { class: "qa-link", type: "button", onclick: goToReference }, "Go to reference ↓"))
+    ? h("div", { class: "qa-pop-actions" }, h("button", { class: "qa-link", type: "button", onclick: goToReference }, goToLabel))
     : null;
 
   const load = () => {

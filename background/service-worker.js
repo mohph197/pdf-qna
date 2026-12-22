@@ -4,7 +4,7 @@
 
 import { ClaudeError, askPaper, findSystems, listModels, writeImplementation } from "./claude.js";
 import { claudeCodeStatus, launchClaudeCode, loginClaudeCode } from "./claude-code.js";
-import { ScholarError, lookupPaper } from "./scholar.js";
+import { ScholarError, lookupPaper, mainPaperUrl } from "./scholar.js";
 import { getSettings } from "../shared/models.js";
 
 const BASE = chrome.runtime.getURL("");
@@ -331,6 +331,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const err = e instanceof ScholarError ? e : new ScholarError("error", e?.message ?? String(e));
         sendResponse({ ok: false, error: { code: err.code, message: err.message } });
       });
+    return true; // async response
+  }
+  // A supplement's citations number the main paper's bibliography.
+  if (msg?.type === "findMainPaper") {
+    mainPaperUrl(msg.url ?? "")
+      .then((url) => sendResponse({ ok: true, url }))
+      .catch((e) => sendResponse({ ok: false, error: { code: e.code ?? "error", message: e.message ?? String(e) } }));
     return true; // async response
   }
   if (msg?.type === "listModels") {

@@ -4,7 +4,7 @@
 // "open in Paper Q&A" offer, readable viewer URLs, "always open" mode and
 // going back to Chrome's viewer, PDFs behind a human check, asking about
 // selected text, the Implement tab's implementation prompts, citation
-// previews (linked and plain-text), where a reference is cited, and paper info with a mocked Semantic Scholar API, and the Claude Code
+// previews (linked, plain-text and in a CVF supplement), where a reference is cited, and paper info with a mocked Semantic Scholar API, and the Claude Code
 // backend through the real native helper with a fake claude
 // (tests/fake-claude.mjs).
 //
@@ -286,6 +286,34 @@ for (const p of unlinkedDoc.getPages()) p.node.delete(PDFName.of("Annots"));
 unlinkedDoc.context.trailerInfo.ID = undefined;
 const UNLINKED = Buffer.from(await unlinkedDoc.save());
 
+// Like CVF's open access site, which serves a paper's supplementary material
+// as a PDF of its own: the paper's first two pages stand in for one. Its
+// citation links name destinations that are only in the main paper, and it
+// has no references section.
+const supplementDoc = await PDFDocument.create();
+const RESNET_PDF = await readFile(PAPER);
+const resnetDoc = await PDFDocument.load(RESNET_PDF);
+for (const p of await supplementDoc.copyPages(resnetDoc, [0, 1])) supplementDoc.addPage(p);
+const SUPPLEMENT = Buffer.from(await supplementDoc.save());
+const CVF = "https://openaccess.thecvf.com/content/CVPR2016";
+const SUPPLEMENT_URL = `${CVF}/supplemental/He_Deep_Residual_Learning_CVPR_2016_supplemental.pdf`;
+const MAIN_URL = `${CVF}/papers/He_Deep_Residual_Learning_for_Image_Recognition_CVPR_2016_paper.pdf`;
+// The proceedings' search results, where the supplement is listed with its paper.
+LOOKUPS["https://openaccess.thecvf.com/CVPR2016"] = {
+  type: "text/html",
+  body: [
+    ["Ren_Faster_R-CNN_Towards_Real-Time", "Ren_Faster_R-CNN"],
+    ["He_Deep_Residual_Learning_for_Image_Recognition", "He_Deep_Residual_Learning"],
+  ]
+    .map(
+      ([paper, supp]) =>
+        `<dt class="ptitle"><a href="/content/CVPR2016/html/${paper}_CVPR_2016_paper.html">T</a></dt><dd>` +
+        `[<a href="/content/CVPR2016/papers/${paper}_CVPR_2016_paper.pdf">pdf</a>] ` +
+        `[<a href="/content/CVPR2016/supplemental/${supp}_CVPR_2016_supplemental.pdf">supp</a>]</dd>`,
+    )
+    .join("\n"),
+};
+
 // Like OpenReview: /gated.pdf redirects to a human check until the "human"
 // cookie is set (by /pass, standing in for completing the check). /picky.pdf
 // serves the PDF only to page loads, never to any fetch. /own.pdf serves it
@@ -429,6 +457,7 @@ try {
       "https://api.crossref.org/*",
       "https://api.openalex.org/*",
       "https://export.arxiv.org/*",
+      "https://openaccess.thecvf.com/*",
     ].map((urlPattern) => ({ urlPattern })),
   });
 
@@ -981,6 +1010,54 @@ try {
     assert.equal(await page.$eval(".qa-pop-count", (e) => e.textContent), "Cited 9 times on 5 pages");
     assert.equal(await page.$eval(".qa-cited-text mark", (e) => e.textContent), "44");
     await page.keyboard.press("Escape");
+  });
+
+  await step("a CVF supplement's citations show the main paper's references", async () => {
+    // The viewer page fetches the supplement and the main paper itself.
+    const sup = await browser.newPage();
+    await sup.setViewport({ width: 1280, height: 800 });
+    await sup.setRequestInterception(true);
+    const served = [];
+    sup.on("request", (req) => {
+      const body = { [SUPPLEMENT_URL]: SUPPLEMENT, [MAIN_URL]: RESNET_PDF }[req.url()];
+      if (!body) return req.continue();
+      served.push(req.url());
+      req.respond({ status: 200, contentType: "application/pdf", body });
+    });
+    try {
+      await sup.goto(`${viewer}?src=${encodeURIComponent(SUPPLEMENT_URL)}`);
+      await sup.waitForFunction(() => /2 pages/.test(document.querySelector(".qa-status")?.textContent), { timeout: 30000 });
+      // The second "[41]" on page 1 is in "[41, 44]"; its link leads nowhere in this file.
+      const link = '.page[data-page-number="1"] .annotationLayer [data-internal-link] a[href*="cite.Simonyan2015"]';
+      await sup.waitForFunction((sel) => document.querySelectorAll(sel).length >= 2, { timeout: 10000 }, link);
+      const at = await sup.evaluate((sel) => {
+        const a = document.querySelectorAll(sel)[1];
+        a.scrollIntoView({ block: "center" });
+        const r = a.getBoundingClientRect();
+        return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+      }, link);
+      await sleep(300);
+      await sup.mouse.click(at.x, at.y);
+      await sup.waitForSelector(".qa-pop .qa-paper-title", { timeout: 20000 });
+      assert.equal(await sup.$eval(".qa-pop .qa-paper-title", (e) => e.textContent), VGG);
+      assert.equal(await sup.$eval(".qa-pop-count", (e) => e.textContent), "[41] · 1 of 2");
+      assert.ok(served.includes(MAIN_URL), "the main paper wasn't fetched");
+      assert.ok(lookupCalls.some((u) => u.href === "https://openaccess.thecvf.com/CVPR2016"), "the proceedings weren't searched");
+      await sup.keyboard.press("ArrowRight");
+      assert.equal(await sup.$eval(".qa-pop-count", (e) => e.textContent), "[44] · 2 of 2");
+      await sup.waitForFunction(() => /^\[44\] C\. Szegedy/.test(document.querySelector(".qa-pop-ref")?.textContent ?? ""), { timeout: 10000 });
+      // The entry is in the main paper, which opens in a new tab at its page.
+      assert.equal(await sup.$eval(".qa-pop-actions .qa-link", (e) => e.textContent), "Open in the main paper ↗");
+      const opened = browser.waitForTarget((t) => t.url().includes("He_Deep_Residual_Learning_for_Image_Recognition"), { timeout: 10000 });
+      await sup.click(".qa-pop-actions .qa-link");
+      const tab = await opened;
+      assert.match(tab.url(), /#page=9$/);
+      await (await tab.page())?.close();
+      // Links to the supplement's own figures and sections aren't citations.
+      assert.equal(await sup.evaluate(() => PDFViewerApplication.page), 1);
+    } finally {
+      await sup.close();
+    }
   });
 
   await step("local file:// PDFs load (with file access allowed)", async () => {
